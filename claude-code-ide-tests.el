@@ -2430,9 +2430,12 @@ sibling instance."
                #'claude-code-ide-mcp-server-tests--mock-ws-send)
               ((symbol-function 'ws-send-404)
                #'claude-code-ide-mcp-server-tests--mock-ws-send-404))
-      ;; Test send-json-response
-      (claude-code-ide-mcp-http-server--send-json-response
-       mock-request 200 '((test . "data")))
+      ;; Test send-json-response.  The function ends the request with
+      ;; (throw 'close-connection nil), which the web-server loop catches;
+      ;; catch it here, or the throw signals `no-catch'.
+      (catch 'close-connection
+        (claude-code-ide-mcp-http-server--send-json-response
+         mock-request 200 '((test . "data"))))
       (should (equal claude-code-ide-mcp-server-tests--last-response-status 200))
       (should (string-match "test.*:.*data" claude-code-ide-mcp-server-tests--last-response))
 
