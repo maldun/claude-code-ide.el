@@ -193,12 +193,17 @@ PARAMS is the parameters alist."
      (signal 'json-rpc-error (list -32601 "Method not found")))))
 
 (defun claude-code-ide-mcp-http-server--handle-initialize (_params)
-  "Handle the initialize method."
+  "Handle the initialize method.
+The reply carries `claude-code-ide-mcp-server-instructions' when it is a
+non-empty string."
   `((protocolVersion . "2024-11-05")
     (capabilities . ((tools . ((listChanged . :json-false)))
                      (logging . ,(make-hash-table :test 'equal))))
     (serverInfo . ((name . "claude-code-ide-mcp-tools")
-                   (version . "0.1.0")))))
+                   (version . "0.1.0")))
+    ,@(when (and (stringp claude-code-ide-mcp-server-instructions)
+                 (not (string-empty-p claude-code-ide-mcp-server-instructions)))
+        `((instructions . ,claude-code-ide-mcp-server-instructions)))))
 
 (defun claude-code-ide-mcp-http-server--handle-tools-list (_params)
   "Handle the tools/list method."

@@ -63,6 +63,17 @@ If nil, a random available port will be selected automatically."
                  (integer :tag "Fixed port"))
   :group 'claude-code-ide-mcp-server)
 
+(defcustom claude-code-ide-mcp-server-instructions nil
+  "Text the MCP tools server returns as its instructions, or nil.
+The server sends it in the reply to the MCP `initialize' request, and
+Claude Code adds it to the context of the session.  Unlike the flag
+`--append-system-prompt', the text travels with the MCP connection, so
+it reaches sessions that Claude Code runs through its background daemon.
+Packages that register tools can use it to say when and how to use them."
+  :type '(choice (const :tag "None" nil)
+                 (string :tag "Instructions text"))
+  :group 'claude-code-ide-mcp-server)
+
 (defcustom claude-code-ide-mcp-server-tools nil
   "Alist of Emacs functions to expose via MCP tools server.
 Each entry is (FUNCTION . PLIST) where PLIST contains:

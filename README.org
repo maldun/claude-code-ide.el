@@ -165,6 +165,7 @@ Claude Code IDE automatically detects your project using Emacs' built-in =projec
 - Each instance runs its own MCP server, so cursor/selection context is shared with /every/ instance of the project, while explicit actions (prompts, at-mentions, diffs) target exactly one.
 - Use =claude-code-ide-list-sessions= to see all instances across all projects and switch between them.
 - Lisp code can call =(claude-code-ide-project-sessions)= for the live sessions of the current project (or of a given directory) and =(claude-code-ide-ensure-session)= to start one only when none exists; the latter returns non-nil if it started one.
+- Packages that register MCP tools can set =claude-code-ide-mcp-server-instructions= (a string): the tools server returns it in its =initialize= reply and Claude Code adds it to the session's context. It travels with the MCP connection, so it also reaches sessions that ignore =--append-system-prompt= (observed with Claude Code 2.1.329, where the flag is dropped when the session runs through the background daemon).
 
 Note for =claude-code-ide-continue=: starting a second continued instance in the same directory forks the same "most recent" conversation — that is CLI behavior.
 

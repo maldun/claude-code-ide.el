@@ -2484,6 +2484,28 @@ sibling instance."
       (should (string-match "emacs-tools" json-str))
       (should (string-match "transport.*:.*http" json-str)))))
 
+(ert-deftest claude-code-ide-mcp-server-test-initialize-instructions ()
+  "Test that the tools server returns its instructions in the initialize reply."
+  (require 'claude-code-ide-mcp-http-server)
+  ;; By default the reply carries no instructions
+  (let ((claude-code-ide-mcp-server-instructions nil))
+    (should-not (assq 'instructions
+                      (claude-code-ide-mcp-http-server--handle-initialize nil))))
+  ;; An empty string is the same as none
+  (let ((claude-code-ide-mcp-server-instructions ""))
+    (should-not (assq 'instructions
+                      (claude-code-ide-mcp-http-server--handle-initialize nil))))
+  ;; A text is returned unchanged next to the existing fields
+  (let ((claude-code-ide-mcp-server-instructions "Use the foo skill first.")
+        (reply nil))
+    (setq reply (claude-code-ide-mcp-http-server--handle-initialize nil))
+    (should (equal (alist-get 'instructions reply) "Use the foo skill first."))
+    (should (assq 'protocolVersion reply))
+    (should (assq 'serverInfo reply))
+    ;; It survives the JSON encoding that goes on the wire
+    (should (string-match-p "\"instructions\":\"Use the foo skill first.\""
+                            (json-encode reply)))))
+
 (ert-deftest claude-code-ide-mcp-server-test-ws-send-fix ()
   "Test that ws-send is called with process, not request."
   ;; Test that verifies our fix for the wrong-type-argument error
