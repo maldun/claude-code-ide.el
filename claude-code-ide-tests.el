@@ -405,6 +405,79 @@ have completed before cleanup.  Waits up to 5 seconds."
                (should (eq (claude-code-ide-mcp--mru-session dir) second)))))))
     (claude-code-ide-tests--clear-processes)))
 
+(ert-deftest claude-code-ide-test-project-sessions ()
+  "Test the public query for the live sessions of a project."
+  (claude-code-ide-tests--clear-processes)
+  (unwind-protect
+      (claude-code-ide-tests--with-temp-directory
+       (lambda ()
+         (let ((dir (claude-code-ide--get-working-directory)))
+           ;; No session yet, for the current project and for an explicit one
+           (should (null (claude-code-ide-project-sessions)))
+           (should (null (claude-code-ide-project-sessions dir)))
+           (let ((session (claude-code-ide-tests--make-session dir)))
+             (should (equal (claude-code-ide-project-sessions) (list session)))
+             (should (equal (claude-code-ide-project-sessions dir) (list session)))
+             ;; Another project owns none
+             (should (null (claude-code-ide-project-sessions "/some/other/dir/")))))))
+    (claude-code-ide-tests--clear-processes)))
+
+(ert-deftest claude-code-ide-test-project-sessions-skip-dead-ones ()
+  "Test that a session whose terminal process died is not reported."
+  (claude-code-ide-tests--clear-processes)
+  (let ((dead-process (make-process :name "test-dead" :command '("true")
+                                    :buffer nil)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'claude-code-ide-mcp--stop-session)
+                   (lambda (session)
+                     (remhash (claude-code-ide-mcp-session-session-id session)
+                              claude-code-ide-mcp--sessions)))
+                  ((symbol-function 'claude-code-ide-mcp-server-session-ended)
+                   #'ignore))
+          (while (process-live-p dead-process)
+            (accept-process-output dead-process 0.05))
+          (claude-code-ide-tests--make-session "/dir-dead/" :process dead-process)
+          (should (null (claude-code-ide-project-sessions "/dir-dead/"))))
+      (claude-code-ide-tests--clear-processes))))
+
+(ert-deftest claude-code-ide-test-ensure-session-starts-when-none ()
+  "Test that `claude-code-ide-ensure-session' starts one session if none runs."
+  (claude-code-ide-tests--clear-processes)
+  (unwind-protect
+      (claude-code-ide-tests--with-temp-directory
+       (lambda ()
+         (let ((starts 0) (seen-prefix :unset))
+           (cl-letf (((symbol-function 'claude-code-ide--start-session)
+                      (lambda (&rest _)
+                        (cl-incf starts)
+                        (setq seen-prefix current-prefix-arg)
+                        (claude-code-ide-tests--make-session
+                         (claude-code-ide--get-working-directory)))))
+             ;; A prefix argument must not make the start prompt for a name
+             (let ((current-prefix-arg '(4)))
+               (should (claude-code-ide-ensure-session)))
+             (should (= starts 1))
+             (should (null seen-prefix))
+             ;; A second call finds the session and starts nothing
+             (should (null (claude-code-ide-ensure-session)))
+             (should (= starts 1))))))
+    (claude-code-ide-tests--clear-processes)))
+
+(ert-deftest claude-code-ide-test-ensure-session-keeps-existing ()
+  "Test that `claude-code-ide-ensure-session' starts nothing if a session exists."
+  (claude-code-ide-tests--clear-processes)
+  (unwind-protect
+      (claude-code-ide-tests--with-temp-directory
+       (lambda ()
+         ;; A session that has no terminal process yet is still starting up
+         (claude-code-ide-tests--make-session (claude-code-ide--get-working-directory))
+         (let ((starts 0))
+           (cl-letf (((symbol-function 'claude-code-ide--start-session)
+                      (lambda (&rest _) (cl-incf starts))))
+             (should (null (claude-code-ide-ensure-session)))
+             (should (= starts 0))))))
+    (claude-code-ide-tests--clear-processes)))
+
 (ert-deftest claude-code-ide-test-cleanup-dead-sessions ()
   "Test that only sessions with a dead terminal process are cleaned up."
   (claude-code-ide-tests--clear-processes)

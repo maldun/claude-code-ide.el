@@ -1585,6 +1585,32 @@ This function handles:
        (signal (car err) (cdr err))))))
 
 ;;;###autoload
+(defun claude-code-ide-project-sessions (&optional directory)
+  "Return the live Claude Code sessions of the project of DIRECTORY.
+DIRECTORY defaults to the root of the current project, the one
+`claude-code-ide' would start an instance for.  Sessions whose terminal
+process has died are cleaned up first and not returned.  A session whose
+terminal is still starting up is returned.  This is the public way to ask
+whether a project has a session; callers need not use the internal
+session registry."
+  (claude-code-ide--cleanup-dead-sessions)
+  (claude-code-ide-mcp--sessions-for-project
+   (or directory (claude-code-ide--get-working-directory))))
+
+;;;###autoload
+(defun claude-code-ide-ensure-session ()
+  "Start a Claude Code instance for the current project unless one exists.
+Return non-nil if an instance was started, nil if the project already
+has a session.  Unlike `claude-code-ide' this never creates a second
+instance and never prompts for an instance name, also under a prefix
+argument."
+  (interactive)
+  (unless (claude-code-ide-project-sessions)
+    (let ((current-prefix-arg nil))
+      (claude-code-ide--start-session))
+    t))
+
+;;;###autoload
 (defun claude-code-ide ()
   "Start a new Claude Code instance for the current project or directory.
 Always creates a new instance; a project may run several concurrently.
