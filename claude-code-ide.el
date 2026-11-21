@@ -115,6 +115,12 @@
   :type 'string
   :group 'claude-code-ide)
 
+(defcustom claude-code-ide-cli-commands '("claude")
+  "Claude Code CLI commands that `claude-code-ide-switch-cli' offers.
+Use it for several accounts, for example (\"claude\" \"claude-work\")."
+  :type '(repeat string)
+  :group 'claude-code-ide)
+
 (defcustom claude-code-ide-buffer-name-function #'claude-code-ide--default-buffer-name
   "Function to generate buffer names for Claude Code sessions.
 The function is called with the working directory and should return a
@@ -1152,6 +1158,24 @@ hook signals wrong-type-argument that way)."
                            (claude-code-ide--session-display-name session))))
 
 ;;; CLI Detection
+
+;;;###autoload
+(defun claude-code-ide-switch-cli (command)
+  "Use COMMAND as the Claude Code CLI for sessions started from now on.
+Interactively, choose from `claude-code-ide-cli-commands'.  Running
+sessions keep the account they were started with."
+  (interactive
+   (list (completing-read
+          (format "Claude command (now %s): " claude-code-ide-cli-path)
+          (delete-dups (append claude-code-ide-cli-commands
+                               (list claude-code-ide-cli-path)))
+          nil nil)))
+  (unless (executable-find command)
+    (user-error "%s is not on `exec-path'" command))
+  (setq claude-code-ide-cli-path command)
+  ;; The availability result is cached for the old command.
+  (claude-code-ide--detect-cli)
+  (message "Claude Code CLI: %s (applies to new sessions)" command))
 
 (defun claude-code-ide--detect-cli ()
   "Detect if Claude Code CLI is available."

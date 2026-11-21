@@ -380,6 +380,8 @@
      :description (lambda () (format "Use side window (%s)"
                                      (if claude-code-ide-use-side-window "ON" "OFF"))))]
    ["CLI Settings"
+    ("m" "Switch CLI command" claude-code-ide-switch-cli
+     :description (lambda () (format "Switch CLI command (%s)" claude-code-ide-cli-path)))
     ("p" "Set CLI path" claude-code-ide--set-cli-path)
     ("x" "Set extra CLI flags" claude-code-ide--set-cli-extra-flags)
     ("a" "Set system prompt" claude-code-ide--set-system-prompt)]

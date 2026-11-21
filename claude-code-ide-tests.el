@@ -466,6 +466,18 @@ have completed before cleanup.  Waits up to 5 seconds."
       (claude-code-ide--detect-cli)
       (should claude-code-ide--cli-available))))
 
+(ert-deftest claude-code-ide-test-switch-cli ()
+  "Switching the CLI sets the path and re-detects availability."
+  (let ((claude-code-ide-cli-path "nonexistent-claude-cli")
+        (claude-code-ide--cli-available t))
+    (claude-code-ide-switch-cli "echo")
+    (should (equal claude-code-ide-cli-path "echo"))
+    (should claude-code-ide--cli-available)
+    ;; A command that does not exist is refused and nothing changes.
+    (should-error (claude-code-ide-switch-cli "no-such-claude-xyz")
+                  :type 'user-error)
+    (should (equal claude-code-ide-cli-path "echo"))))
+
 (ert-deftest claude-code-ide-test-ensure-cli ()
   "Test CLI availability checking."
   (let ((claude-code-ide--cli-available nil)
