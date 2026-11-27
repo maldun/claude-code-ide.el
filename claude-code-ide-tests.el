@@ -4742,6 +4742,97 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
        (claude-code-ide-tests--stop-all-sessions)
        (claude-code-ide-tests--clear-processes)))))
 
+;;; History buffer tests
+
+(defun claude-code-ide-tests--write-transcript (file)
+  "Write a small transcript to FILE."
+  (with-temp-file file
+    (insert "{\"type\":\"mode\",\"mode\":\"normal\"}\n"
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello there\"}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"secret\"},{\"type\":\"text\",\"text\":\"Hi!\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"/x\"}}]}}\n"
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"abcdefghijklmnopqrstuvwxyz\"}]}}\n"
+            "not json\n")))
+
+(ert-deftest claude-code-ide-test-history-generate-id ()
+  (should (string-match-p
+           "\\`[0-9a-f]\\{8\\}-[0-9a-f]\\{4\\}-4[0-9a-f]\\{3\\}-[89ab][0-9a-f]\\{3\\}-[0-9a-f]\\{12\\}\\'"
+           (claude-code-ide-history--generate-id))))
+
+(ert-deftest claude-code-ide-test-history-render-file ()
+  (let ((file (make-temp-file "cci-transcript" nil ".jsonl"))
+        (claude-code-ide-history-max-tool-output 20))
+    (unwind-protect
+        (progn
+          (claude-code-ide-tests--write-transcript file)
+          (let ((text (claude-code-ide-history--render-file file)))
+            (should (string-match-p "── You ──\nhello there" text))
+            (should (string-match-p "── Claude ──\nHi!" text))
+            (should (string-match-p "\\[tool: Read\\] {\"file_path\":\"/x\"}" text))
+            (should-not (string-match-p "secret" text))
+            (should (string-match-p "\\[result\\]\nabcdefghijklmnopqrst\n\\[\\.\\.\\. 6 more" text))))
+      (delete-file file))))
+
+(ert-deftest claude-code-ide-test-history-transcript-file ()
+  (let* ((config (make-temp-file "cci-config" t))
+         (claude-code-ide-history-config-directory config)
+         (dir (claude-code-ide-history--projects-directory "/tmp/my.proj/")))
+    (unwind-protect
+        (progn
+          (should (equal (file-name-nondirectory dir) "-tmp-my-proj"))
+          (should-not (claude-code-ide-history-transcript-file "/tmp/my.proj/" "a"))
+          (make-directory dir t)
+          (let ((old (expand-file-name "old.jsonl" dir))
+                (new (expand-file-name "new.jsonl" dir)))
+            (write-region "" nil old)
+            (write-region "" nil new)
+            (set-file-times old (time-subtract (current-time) 100))
+            ;; The exact id wins, otherwise the newest transcript
+            (should (equal (claude-code-ide-history-transcript-file "/tmp/my.proj/" "old") old))
+            (should (equal (claude-code-ide-history-transcript-file "/tmp/my.proj/" "zzz") new))
+            (should (equal (claude-code-ide-history-transcript-file "/tmp/my.proj/") new))))
+      (delete-directory config t))))
+
+(ert-deftest claude-code-ide-test-history-build-command-session-id ()
+  (let ((claude-code-ide--pending-transcript-id "abc-123"))
+    (cl-letf (((symbol-function 'claude-code-ide-mcp-server-ensure-server) #'ignore))
+      (should (string-match-p "--session-id abc-123"
+                              (claude-code-ide--build-claude-command nil nil "s")))
+      (should-not (string-match-p "--session-id"
+                                  (claude-code-ide--build-claude-command t nil "s")))
+      (should-not (string-match-p "--session-id"
+                                  (claude-code-ide--build-claude-command nil t "s"))))))
+
+(ert-deftest claude-code-ide-test-toggle-history ()
+  (let ((config (make-temp-file "cci-config" t))
+        (term (generate-new-buffer " *cci-term*"))
+        (win-buf nil))
+    (unwind-protect
+        (let* ((claude-code-ide-history-config-directory config)
+               (dir (claude-code-ide-history--projects-directory "/tmp/proj"))
+               (session (make-claude-code-ide-mcp-session :project-dir "/tmp/proj")))
+          (make-directory dir t)
+          (claude-code-ide-tests--write-transcript
+           (expand-file-name "id1.jsonl" dir))
+          (with-current-buffer term
+            (setq-local claude-code-ide--session session)
+            (setq-local claude-code-ide--transcript-id "id1"))
+          (save-window-excursion
+            (switch-to-buffer term)
+            (claude-code-ide-toggle-history)
+            (setq win-buf (window-buffer))
+            (set-buffer win-buf)
+            (should (derived-mode-p 'claude-code-ide-history-mode))
+            (should (string-match-p "hello there" (buffer-string)))
+            (should buffer-read-only)
+            (claude-code-ide-toggle-history)
+            (should (eq (window-buffer) term)))
+          (kill-buffer term)
+          (with-current-buffer win-buf
+            (should-error (claude-code-ide-toggle-history) :type 'user-error)))
+      (when (buffer-live-p win-buf) (kill-buffer win-buf))
+      (when (buffer-live-p term) (kill-buffer term))
+      (delete-directory config t))))
+
 (provide 'claude-code-ide-tests)
 
 ;; Local Variables:

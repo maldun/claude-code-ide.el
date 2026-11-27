@@ -61,6 +61,7 @@
 (require 'cl-lib)
 (require 'project)
 (require 'claude-code-ide-debug)
+(require 'claude-code-ide-history)
 (require 'claude-code-ide-mcp)
 (require 'claude-code-ide-transient)
 (require 'claude-code-ide-mcp-server)
@@ -1157,6 +1158,31 @@ hook signals wrong-type-argument that way)."
     (claude-code-ide-debug "Cleaned up Claude Code session %s"
                            (claude-code-ide--session-display-name session))))
 
+;;; History buffer
+
+;;;###autoload
+(defun claude-code-ide-toggle-history ()
+  "Switch between a Claude terminal buffer and its readable history buffer.
+The terminal only keeps what the CLI paints on screen, so scrolling it
+back does not reach earlier conversation.  The history buffer renders
+the CLI's full transcript of the session as a normal, searchable Emacs
+buffer.  Call this again from the history buffer to return."
+  (interactive)
+  (cond
+   ((derived-mode-p 'claude-code-ide-history-mode)
+    (let ((terminal claude-code-ide-history--terminal))
+      (unless (buffer-live-p terminal)
+        (user-error "The Claude session of this history has ended"))
+      (set-window-buffer (selected-window) terminal)))
+   ((claude-code-ide--buffer-session)
+    (let* ((session (claude-code-ide--buffer-session))
+           (history (claude-code-ide-history-buffer
+                     (current-buffer)
+                     (claude-code-ide-mcp-session-project-dir session)
+                     claude-code-ide--transcript-id)))
+      (set-window-buffer (selected-window) history)))
+   (t (user-error "Not in a Claude Code buffer"))))
+
 ;;; CLI Detection
 
 ;;;###autoload
@@ -1213,6 +1239,12 @@ If the window is not visible, it will be shown in a side window."
           (setf (claude-code-ide-mcp-session-original-tab session) (tab-bar--current-tab)))
         (claude-code-ide-debug "Claude Code window shown")))))
 
+;; Bound while a session starts; names the CLI transcript of a fresh session.
+(defvar claude-code-ide--pending-transcript-id nil)
+
+(defvar-local claude-code-ide--transcript-id nil
+  "Id of the CLI transcript behind this terminal buffer, or nil if unknown.")
+
 (defun claude-code-ide--build-claude-command (&optional continue resume session-id)
   "Build the Claude command with optional flags.
 If CONTINUE is non-nil, add the -c flag.
@@ -1232,6 +1264,10 @@ Additional flags from `claude-code-ide-cli-extra-flags' are also included."
     ;; Add continue flag if requested
     (when continue
       (setq claude-cmd (concat claude-cmd " -c")))
+    ;; A fresh conversation gets a known id so its transcript can be found
+    (when (and claude-code-ide--pending-transcript-id (not resume) (not continue))
+      (setq claude-cmd (concat claude-cmd " --session-id "
+                               claude-code-ide--pending-transcript-id)))
     ;; Add append-system-prompt flag with Emacs context
     (let ((emacs-prompt "IMPORTANT: Connected to Emacs via claude-code-ide.el integration. Emacs uses mixed coordinates: Lines: 1-based (line 1 = first line), Columns: 0-based (column 0 = first column). Example: First character in file is at line 1, column 0. Available: xref (LSP), tree-sitter, imenu, project.el, flycheck/flymake diagnostics. Context-aware with automatic project/file/selection tracking.")
           (combined-prompt nil))
@@ -1504,6 +1540,8 @@ This function handles:
                             (generate-new-buffer-name base)
                           base)))
          (session-id (claude-code-ide--generate-session-id working-dir))
+         (transcript-id (unless (or continue resume)
+                          (claude-code-ide-history--generate-id)))
          (session nil)
          (registered nil))
     (condition-case err
@@ -1517,15 +1555,18 @@ This function handles:
           (claude-code-ide-mcp-server-session-started session-id working-dir nil)
           (setq registered t)
           (let* ((port (claude-code-ide-mcp-session-port session))
-                 (buffer-and-process (claude-code-ide--create-terminal-session
-                                      buffer-name working-dir port continue resume session-id))
+                 (buffer-and-process (let ((claude-code-ide--pending-transcript-id
+                                           transcript-id))
+                                       (claude-code-ide--create-terminal-session
+                                        buffer-name working-dir port continue resume session-id)))
                  (buffer (car buffer-and-process))
                  (process (cdr buffer-and-process)))
             (setf (claude-code-ide-mcp-session-buffer session) buffer
                   (claude-code-ide-mcp-session-process session) process)
             (claude-code-ide-mcp-server-update-session-buffer session-id buffer)
             (with-current-buffer buffer
-              (setq-local claude-code-ide--session session))
+              (setq-local claude-code-ide--session session)
+              (setq-local claude-code-ide--transcript-id transcript-id))
             ;; Install global terminal advice for the first live instance
             (claude-code-ide--maybe-install-global-advice)
             ;; Set up process sentinel to clean up when Claude exits.

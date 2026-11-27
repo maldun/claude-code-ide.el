@@ -45,6 +45,7 @@
 (declare-function claude-code-ide-send-prompt "claude-code-ide" (&optional prompt session))
 (declare-function claude-code-ide-send-escape "claude-code-ide" ())
 (declare-function claude-code-ide-insert-newline "claude-code-ide" ())
+(declare-function claude-code-ide-toggle-history "claude-code-ide" ())
 (declare-function claude-code-ide-toggle "claude-code-ide" (&optional pick))
 (declare-function claude-code-ide-show-all "claude-code-ide" (&optional all-projects))
 (declare-function claude-code-ide-check-status "claude-code-ide" ())
@@ -341,6 +342,7 @@
     ("l" "List all sessions" claude-code-ide-list-sessions)]
    ["Navigation"
     ("b" "Switch to Claude buffer" claude-code-ide-switch-to-buffer)
+    ("h" "Toggle history buffer" claude-code-ide-toggle-history)
     ("w" "Toggle project windows" claude-code-ide-toggle)
     ("W" "Toggle all windows" claude-code-ide-toggle-recent)
     ("a" "Show all instances" claude-code-ide-show-all)]
