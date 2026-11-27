@@ -32,15 +32,35 @@ Longer results are cut and marked.  Nil means never truncate."
   :type '(choice (const :tag "No limit" nil) integer)
   :group 'claude-code-ide-history)
 
+(defcustom claude-code-ide-history-detailed nil
+  "Whether new history buffers include tool calls and their output.
+Nil shows only what you wrote and Claude's written answers.  In a
+history buffer, \\<claude-code-ide-history-mode-map>\\[claude-code-ide-history-toggle-detail] switches between the two views."
+  :type 'boolean
+  :group 'claude-code-ide-history)
+
+(defcustom claude-code-ide-history-code-color "blue"
+  "Terminal color used for code in the history buffer.
+A color name such as \"blue\" or \"cyan\"; it is looked up in the matching
+`vterm-color-NAME' face (then `ansi-color-NAME'), so the history follows
+the terminal's palette.  Re-render a history buffer with `g' to apply."
+  :type '(choice (const "blue") (const "cyan") (const "green")
+                 (const "magenta") (const "yellow") (const "red")
+                 (const "white") (const "bright-blue") (const "bright-cyan")
+                 (string :tag "Other color name"))
+  :group 'claude-code-ide-history)
+
 (defcustom claude-code-ide-history-show-thinking nil
-  "Whether the history buffer includes the model's thinking blocks."
+  "Whether the detailed history view includes the model's thinking blocks."
   :type 'boolean
   :group 'claude-code-ide-history)
 
 (defcustom claude-code-ide-history-config-directory nil
   "Directory holding the CLI's data (the one containing `projects').
-Nil means use the CLAUDE_CONFIG_DIR environment variable, falling
-back to ~/.claude."
+Nil means look in the CLAUDE_CONFIG_DIR environment variable, in
+~/.claude, and in every other ~/.claude* directory.  The last one
+covers wrapper commands that set CLAUDE_CONFIG_DIR themselves, which
+Emacs cannot see."
   :type '(choice (const :tag "Automatic" nil) directory)
   :group 'claude-code-ide-history)
 
@@ -57,31 +77,47 @@ back to ~/.claude."
             (+ 8 (random 4)) (substring hex 17 20)
             (substring hex 20 32))))
 
-(defun claude-code-ide-history--projects-directory (project-dir)
-  "Return the directory where the CLI stores transcripts of PROJECT-DIR."
-  (let* ((config (or claude-code-ide-history-config-directory
-                     (getenv "CLAUDE_CONFIG_DIR")
-                     "~/.claude"))
-         (path (directory-file-name (expand-file-name project-dir))))
+(defun claude-code-ide-history--config-directories ()
+  "Return the CLI data directories to search for transcripts."
+  (if claude-code-ide-history-config-directory
+      (list (expand-file-name claude-code-ide-history-config-directory))
+    (delete-dups
+     (append (when-let* ((env (getenv "CLAUDE_CONFIG_DIR")))
+               (list (expand-file-name env)))
+             (list (expand-file-name "~/.claude"))
+             (directory-files (expand-file-name "~") t "\\`\\.claude[^/]*\\'")))))
+
+(defun claude-code-ide-history--projects-directory (project-dir &optional config)
+  "Return where the CLI stores transcripts of PROJECT-DIR.
+CONFIG is the CLI data directory; it defaults to the first candidate."
+  (let ((path (directory-file-name (expand-file-name project-dir))))
     (expand-file-name
      (replace-regexp-in-string "[^[:alnum:]]" "-" path)
-     (expand-file-name "projects" config))))
+     (expand-file-name
+      "projects"
+      (or config (car (claude-code-ide-history--config-directories)))))))
+
+(defun claude-code-ide-history--mtime (file)
+  "Return the modification time of FILE."
+  (file-attribute-modification-time (file-attributes file)))
 
 (defun claude-code-ide-history-transcript-file (project-dir &optional id)
   "Return the transcript file for the session ID in PROJECT-DIR, or nil.
-Without ID, or when its file does not exist yet, fall back to the most
-recently modified transcript of the project."
-  (let* ((dir (claude-code-ide-history--projects-directory project-dir))
-         (exact (and id (expand-file-name (concat id ".jsonl") dir))))
-    (cond
-     ((and exact (file-exists-p exact)) exact)
-     ((file-directory-p dir)
-      (car (sort (directory-files dir t "\\.jsonl\\'")
-                 (lambda (a b)
-                   (time-less-p (file-attribute-modification-time
-                                 (file-attributes b))
-                                (file-attribute-modification-time
-                                 (file-attributes a))))))))))
+Every candidate data directory is searched.  Without ID, or when no
+file for it exists yet, fall back to the most recently modified
+transcript of the project."
+  (let (exact all)
+    (dolist (config (claude-code-ide-history--config-directories))
+      (let ((dir (claude-code-ide-history--projects-directory project-dir config)))
+        (when (file-directory-p dir)
+          (when id
+            (let ((file (expand-file-name (concat id ".jsonl") dir)))
+              (when (file-exists-p file) (setq exact file))))
+          (setq all (append (directory-files dir t "\\.jsonl\\'") all)))))
+    (or exact
+        (car (sort all (lambda (a b)
+                         (time-less-p (claude-code-ide-history--mtime b)
+                                      (claude-code-ide-history--mtime a))))))))
 
 ;;; Rendering
 
@@ -105,35 +141,130 @@ recently modified transcript of the project."
                (if (listp content) content nil)
                "\n")))
 
+(defun claude-code-ide-history--format-input (input)
+  "Return a one-line summary of a tool call's INPUT alist."
+  (if (consp input)
+      (mapconcat
+       (lambda (pair)
+         (format "%s=%s" (car-safe pair)
+                 (let ((v (cdr-safe pair)))
+                   (if (stringp v) (prin1-to-string v) (format "%S" v)))))
+       input " ")
+    ""))
+
+;;; Styling in the terminal's colors
+
+(defvar claude-code-ide-history--detailed nil
+  "Non-nil while rendering the detailed view with tool calls and output.")
+
+(defun claude-code-ide-history--terminal-color (name fallback)
+  "Return the foreground of the terminal color face NAME, or FALLBACK.
+NAME is a suffix such as \"blue\", looked up among the vterm faces and
+then the built-in ANSI faces, so the history matches the terminal."
+  (or (cl-some (lambda (face)
+                 (and (facep face)
+                      (let ((fg (face-foreground face nil t)))
+                        (and (stringp fg)
+                             (not (string-prefix-p "unspecified" fg))
+                             fg))))
+               (list (intern (format "vterm-color-%s" name))
+                     (intern (format "ansi-color-%s" name))))
+      fallback))
+
+(defun claude-code-ide-history--face (kind)
+  "Return the face spec for KIND (code, dim, you, claude, bold)."
+  (pcase kind
+    ('code `(:foreground ,(claude-code-ide-history--terminal-color
+                          claude-code-ide-history-code-color "#3b8eea")))
+    ('dim `(:foreground ,(claude-code-ide-history--terminal-color "bright-black" "#808080")))
+    ('you `(:weight bold :foreground ,(claude-code-ide-history--terminal-color "green" "#23d18b")))
+    ('claude `(:weight bold :foreground ,(claude-code-ide-history--terminal-color "magenta" "#d670d6")))
+    (_ '(:weight bold))))
+
+(defun claude-code-ide-history--style-inline (line)
+  "Style the inline markdown of LINE: drop backticks and ** markers."
+  (let ((pos 0) parts)
+    (while (string-match "`\\([^`\n]+\\)`\\|\\*\\*\\([^*\n]+\\)\\*\\*" line pos)
+      (push (substring line pos (match-beginning 0)) parts)
+      (push (if (match-beginning 1)
+                (propertize (match-string 1 line)
+                            'face (claude-code-ide-history--face 'code))
+              (propertize (match-string 2 line)
+                          'face (claude-code-ide-history--face 'bold)))
+            parts)
+      (setq pos (match-end 0)))
+    (push (substring line pos) parts)
+    (apply #'concat (nreverse parts))))
+
+(defun claude-code-ide-history--style-markdown (text)
+  "Return TEXT with its markdown shown the way the terminal shows it.
+Headings are bold, `code` and fenced blocks are blue, **bold** is
+bold; the markers themselves are dropped so copying yields clean text."
+  (let ((in-fence nil) lines)
+    (dolist (line (split-string text "\n"))
+      (cond
+       ((string-match-p "\\`[ \t]*```" line)
+        (setq in-fence (not in-fence)))
+       (in-fence
+        (push (propertize line 'face (claude-code-ide-history--face 'code))
+              lines))
+       ((string-match "\\`#+[ \t]+\\(.*\\)" line)
+        (push (propertize (match-string 1 line)
+                          'face (claude-code-ide-history--face 'bold))
+              lines))
+       (t (push (claude-code-ide-history--style-inline line) lines))))
+    (mapconcat #'identity (nreverse lines) "\n")))
+
+(defun claude-code-ide-history--dim (text)
+  "Return TEXT indented and dimmed, like tool output in the terminal."
+  (propertize (mapconcat (lambda (line) (concat "  " line))
+                         (split-string text "\n") "\n")
+              'face (claude-code-ide-history--face 'dim)))
+
 (defun claude-code-ide-history--render-block (block)
-  "Return the text for one content BLOCK, or nil to omit it."
+  "Return the styled text for one content BLOCK, or nil to omit it."
   (if (stringp block)
-      block
+      (claude-code-ide-history--style-markdown block)
     (pcase (alist-get 'type block)
-      ("text" (alist-get 'text block))
-      ("thinking"
+      ("text" (claude-code-ide-history--style-markdown
+               (or (alist-get 'text block) "")))
+      ((and "thinking" (guard claude-code-ide-history--detailed))
        (when claude-code-ide-history-show-thinking
-         (format "(thinking)\n%s" (alist-get 'thinking block))))
-      ("tool_use"
-       (format "[tool: %s] %s" (alist-get 'name block)
-               (claude-code-ide-history--truncate
-                (json-serialize (or (alist-get 'input block) (make-hash-table))
-                                :null-object nil :false-object :false))))
-      ("tool_result"
-       (format "[result]\n%s"
-               (claude-code-ide-history--truncate
-                (claude-code-ide-history--tool-result-text
-                 (alist-get 'content block)))))
-      ("image" "[image]")
+         (claude-code-ide-history--dim (or (alist-get 'thinking block) ""))))
+      ((and "tool_use" (guard claude-code-ide-history--detailed))
+       (concat (propertize (format "● %s " (alist-get 'name block))
+                           'face (claude-code-ide-history--face 'bold))
+               (propertize
+                (string-trim
+                 (replace-regexp-in-string
+                  "\n+" " "
+                  (claude-code-ide-history--truncate
+                   (claude-code-ide-history--format-input
+                    (alist-get 'input block)))))
+                'face (claude-code-ide-history--face 'dim))))
+      ((and "tool_result" (guard claude-code-ide-history--detailed))
+       (claude-code-ide-history--dim
+        (claude-code-ide-history--truncate
+         (claude-code-ide-history--tool-result-text
+          (alist-get 'content block)))))
+      ((and "image" (guard claude-code-ide-history--detailed))
+       (claude-code-ide-history--dim "[image]"))
       (_ nil))))
 
+(defun claude-code-ide-history--role-header (role)
+  "Return the styled heading for ROLE (`you' or `claude')."
+  (propertize (if (eq role 'you) "You" "Claude")
+              'face (claude-code-ide-history--face role)))
+
 (defun claude-code-ide-history--render-entry (entry)
-  "Return the history text for one transcript ENTRY alist, or nil."
+  "Return (ROLE . BODY) for one transcript ENTRY alist, or nil.
+ROLE is `you' or `claude', or nil for an entry made only of tool
+calls and results, which belongs to the turn before it."
   (let* ((type (alist-get 'type entry))
          (message (alist-get 'message entry))
          (content (and message (alist-get 'content message)))
-         (role (cond ((equal type "user") "You")
-                     ((equal type "assistant") "Claude"))))
+         (role (cond ((equal type "user") 'you)
+                     ((equal type "assistant") 'claude))))
     (when (and role content (not (eq (alist-get 'isMeta entry) t)))
       (let* ((blocks (if (stringp content) (list content) (append content nil)))
              (parts (delq nil (mapcar #'claude-code-ide-history--render-block
@@ -145,33 +276,48 @@ recently modified transcript of the project."
                                        blocks))))
         (when parts
           (if tool-only
-              (concat (mapconcat #'identity parts "\n") "\n")
-            (format "── %s ──\n%s\n" role
-                    (string-trim (mapconcat #'identity parts "\n")))))))))
+              (cons nil (mapconcat #'identity parts "\n"))
+            (cons role (string-trim (mapconcat #'identity parts "\n\n")))))))))
 
-(defun claude-code-ide-history--render-file (file)
-  "Return the readable history of the transcript FILE as a string."
+(defun claude-code-ide-history--render-file (file &optional detailed)
+  "Return the readable history of the transcript FILE as a string.
+With DETAILED, include tool calls and their output.  Consecutive
+entries of the same speaker share one heading."
   (with-temp-buffer
     (insert-file-contents file)
-    (let (chunks)
+    (let ((claude-code-ide-history--detailed detailed)
+          (last-role nil)
+          chunks)
       (goto-char (point-min))
       (while (not (eobp))
         (let ((line (buffer-substring (point) (line-end-position))))
           (unless (string-empty-p line)
-            (when-let* ((entry (ignore-errors
-                                 (json-parse-string
-                                  line :object-type 'alist
-                                  :array-type 'list
-                                  :null-object nil :false-object nil)))
-                        (text (claude-code-ide-history--render-entry entry)))
-              (push text chunks))))
+            ;; One odd entry must not blank the whole history
+            (when-let* ((rendered
+                         (condition-case nil
+                             (claude-code-ide-history--render-entry
+                              (json-parse-string
+                               line :object-type 'alist :array-type 'list
+                               :null-object nil :false-object nil))
+                           (error nil))))
+              (let ((role (car rendered)) (body (cdr rendered)))
+                (cond
+                 ((null role) (push body chunks))
+                 ((eq role last-role) (push body chunks))
+                 (t (setq last-role role)
+                    (push (concat (claude-code-ide-history--role-header role)
+                                  "\n" body)
+                          chunks)))))))
         (forward-line 1))
-      (mapconcat #'identity (nreverse chunks) "\n"))))
+      (mapconcat #'identity (nreverse chunks) "\n\n"))))
 
 ;;; The history buffer
 
 (defvar-local claude-code-ide-history--terminal nil
   "The terminal buffer this history buffer belongs to.")
+
+(defvar-local claude-code-ide-history--show-detail nil
+  "Non-nil when this buffer shows tool calls and their output.")
 
 (defvar-local claude-code-ide-history--file nil
   "The transcript file this history buffer renders.")
@@ -179,16 +325,28 @@ recently modified transcript of the project."
 (defvar claude-code-ide-history-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "g") #'claude-code-ide-history-refresh)
+    (define-key map (kbd "d") #'claude-code-ide-history-toggle-detail)
     (define-key map (kbd "q") #'claude-code-ide-toggle-history)
+    (define-key map (kbd "C-c C-v") #'claude-code-ide-toggle-history)
     map)
   "Keymap for `claude-code-ide-history-mode'.")
 
-(define-derived-mode claude-code-ide-history-mode special-mode "Claude-History"
-  "Read-only view of a Claude Code conversation.
+(define-minor-mode claude-code-ide-history-mode
+  "Minor mode of the Claude Code history buffer.
 \\<claude-code-ide-history-mode-map>\\[claude-code-ide-history-refresh] reloads it,
 \\[claude-code-ide-toggle-history] returns to the terminal."
+  :lighter " Claude-History"
+  :keymap claude-code-ide-history-mode-map
   (setq-local revert-buffer-function
               (lambda (&rest _) (claude-code-ide-history-refresh))))
+
+(defun claude-code-ide-history--setup-buffer ()
+  "Make the current buffer a read-only history buffer.
+Must run before buffer-local state is set, as a major mode resets it."
+  (special-mode)
+  (setq-local truncate-lines nil)
+  (visual-line-mode 1)
+  (claude-code-ide-history-mode 1))
 
 (defun claude-code-ide-history-refresh ()
   "Re-render the current history buffer from its transcript.
@@ -198,15 +356,37 @@ Point stays where it was, or follows the end if it was at the end."
                (file-readable-p claude-code-ide-history--file))
     (user-error "No transcript to read yet"))
   (let* ((text (claude-code-ide-history--render-file
-                claude-code-ide-history--file))
+                claude-code-ide-history--file
+                claude-code-ide-history--show-detail))
          (at-end (>= (point) (1- (point-max))))
          (old-point (point))
          (inhibit-read-only t))
+    (claude-code-ide-history--update-header)
     (erase-buffer)
     (insert text)
+    (when (string-empty-p text)
+      (message "No messages in %s yet" claude-code-ide-history--file))
     (goto-char (if at-end (point-max) (min old-point (point-max))))
     (dolist (win (get-buffer-window-list (current-buffer) nil t))
       (set-window-point win (point)))))
+
+(defun claude-code-ide-history--update-header ()
+  "Show the transcript and the current view in the header line."
+  (setq header-line-format
+        (format " %s view (d: %s) | %s"
+                (if claude-code-ide-history--show-detail "Detailed" "Conversation")
+                (if claude-code-ide-history--show-detail "conversation only" "show tools")
+                claude-code-ide-history--file)))
+
+(defun claude-code-ide-history-toggle-detail ()
+  "Switch between the conversation-only and the detailed history view.
+The conversation view shows what you wrote and Claude's written
+answers; the detailed view adds tool calls and their output."
+  (interactive)
+  (setq claude-code-ide-history--show-detail
+        (not claude-code-ide-history--show-detail))
+  (goto-char (point-max))
+  (claude-code-ide-history-refresh))
 
 (defun claude-code-ide-history-buffer (terminal project-dir id)
   "Return the history buffer for TERMINAL, creating it if needed.
@@ -220,8 +400,10 @@ PROJECT-DIR and ID locate the transcript."
                             "*" (string-remove-prefix
                                  "*" (buffer-name terminal)))))))
       (with-current-buffer buffer
-        (unless (derived-mode-p 'claude-code-ide-history-mode)
-          (claude-code-ide-history-mode))
+        (unless claude-code-ide-history-mode
+          (claude-code-ide-history--setup-buffer)
+          (setq claude-code-ide-history--show-detail
+                claude-code-ide-history-detailed))
         (setq claude-code-ide-history--terminal terminal
               claude-code-ide-history--file file)
         (claude-code-ide-history-refresh))

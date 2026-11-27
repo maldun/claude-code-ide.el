@@ -466,6 +466,45 @@ have completed before cleanup.  Waits up to 5 seconds."
       (claude-code-ide--detect-cli)
       (should claude-code-ide--cli-available))))
 
+(ert-deftest claude-code-ide-test-switch-cli-offers-restart ()
+  "Declining leaves the session alone; accepting restarts it, same name."
+  (let* ((session (make-claude-code-ide-mcp-session
+                   :project-dir "/tmp/proj/" :instance-name "refactor"))
+         (restarted nil))
+    (cl-letf (((symbol-function 'claude-code-ide--resolve-session)
+               (lambda (&rest _) session))
+              ((symbol-function 'claude-code-ide--restart-session)
+               (lambda (s) (setq restarted s))))
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
+        (claude-code-ide--offer-restart "echo")
+        (should-not restarted))
+      (cl-letf (((symbol-function 'y-or-n-p)
+                 (lambda (prompt)
+                   (should (string-match-p "proj:refactor.*echo" prompt))
+                   t)))
+        (claude-code-ide--offer-restart "echo")
+        (should (eq restarted session))))
+    ;; No running session, no question
+    (cl-letf (((symbol-function 'claude-code-ide--resolve-session) #'ignore)
+              ((symbol-function 'y-or-n-p)
+               (lambda (&rest _) (ert-fail "asked without a session"))))
+      (claude-code-ide--offer-restart "echo"))))
+
+(ert-deftest claude-code-ide-test-restart-session ()
+  "Restart kills the old terminal and starts a new one with the same name."
+  (let* ((buffer (generate-new-buffer " *cci-restart*"))
+         (session (make-claude-code-ide-mcp-session
+                   :project-dir "/tmp/proj/" :instance-name "refactor"
+                   :buffer buffer))
+         started)
+    (cl-letf (((symbol-function 'claude-code-ide--start-session)
+               (lambda (&optional continue resume override)
+                 (setq started (list continue resume override default-directory)
+                       )
+                 (should-not (buffer-live-p buffer)))))
+      (claude-code-ide--restart-session session)
+      (should (equal started '(nil nil ("refactor") "/tmp/proj/"))))))
+
 (ert-deftest claude-code-ide-test-switch-cli ()
   "Switching the CLI sets the path and re-detects availability."
   (let ((claude-code-ide-cli-path "nonexistent-claude-cli")
@@ -4749,9 +4788,39 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
   (with-temp-file file
     (insert "{\"type\":\"mode\",\"mode\":\"normal\"}\n"
             "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello there\"}}\n"
-            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"secret\"},{\"type\":\"text\",\"text\":\"Hi!\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"/x\"}}]}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"secret\"},{\"type\":\"text\",\"text\":\"Hi!\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"/x\",\"opts\":[{\"a\":1}]}}]}}\n"
             "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"abcdefghijklmnopqrstuvwxyz\"}]}}\n"
             "not json\n")))
+
+;; Markdown markers are dropped and the content carries the terminal colors
+(ert-deftest claude-code-ide-test-history-style-markdown ()
+  (let ((text (claude-code-ide-history--style-markdown
+               "# Title\nuse `foo` and **bar**\n```\ncode `x`\n```\nend")))
+    (should (equal (substring-no-properties text)
+                   "Title\nuse foo and bar\ncode `x`\nend"))
+    (should (plist-get (get-text-property 0 'face text) :weight))
+    (let ((pos (string-search "foo" text)))
+      (should (plist-get (get-text-property pos 'face text) :foreground)))
+    (let ((pos (string-search "code" text)))
+      (should (plist-get (get-text-property pos 'face text) :foreground)))
+    (should-not (get-text-property (string-search "end" text) 'face text))))
+
+(ert-deftest claude-code-ide-test-history-terminal-color ()
+  (should (stringp (claude-code-ide-history--terminal-color "blue" "#000000")))
+  (should (equal (claude-code-ide-history--terminal-color "no-such-color" "#123456")
+                 "#123456")))
+
+(ert-deftest claude-code-ide-test-history-code-color-setting ()
+  (let ((claude-code-ide-history-code-color "cyan"))
+    (should (equal (plist-get (claude-code-ide-history--face 'code) :foreground)
+                   (claude-code-ide-history--terminal-color "cyan" "#3b8eea"))))
+  (let ((claude-code-ide-history-code-color "no-such-color"))
+    (should (equal (plist-get (claude-code-ide-history--face 'code) :foreground)
+                   "#3b8eea"))))
+
+(ert-deftest claude-code-ide-test-history-key-bound-in-history-map ()
+  (should (eq (lookup-key claude-code-ide-history-mode-map (kbd "C-c C-v"))
+              'claude-code-ide-toggle-history)))
 
 (ert-deftest claude-code-ide-test-history-generate-id ()
   (should (string-match-p
@@ -4764,12 +4833,39 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
     (unwind-protect
         (progn
           (claude-code-ide-tests--write-transcript file)
-          (let ((text (claude-code-ide-history--render-file file)))
-            (should (string-match-p "── You ──\nhello there" text))
-            (should (string-match-p "── Claude ──\nHi!" text))
-            (should (string-match-p "\\[tool: Read\\] {\"file_path\":\"/x\"}" text))
+          (let ((text (substring-no-properties
+                       (claude-code-ide-history--render-file file t))))
+            (should (string-match-p "You\nhello there" text))
+            (should (string-match-p "Claude\nHi!" text))
+            (should (string-match-p "● Read file_path=\"/x\"" text))
             (should-not (string-match-p "secret" text))
-            (should (string-match-p "\\[result\\]\nabcdefghijklmnopqrst\n\\[\\.\\.\\. 6 more" text))))
+            (should (string-match-p "  abcdefghijklmnopqrst\n  \\[\\.\\.\\. 6 more characters\\]" text))))
+      (delete-file file))))
+
+;; Without tool output the history is just the conversation
+(ert-deftest claude-code-ide-test-history-conversation-view ()
+  (let ((file (make-temp-file "cci-transcript" nil ".jsonl")))
+    (unwind-protect
+        (progn
+          (claude-code-ide-tests--write-transcript file)
+          (let ((text (substring-no-properties
+                       (claude-code-ide-history--render-file file))))
+            (should (string-match-p "You\nhello there" text))
+            (should (string-match-p "Claude\nHi!" text))
+            (should-not (string-match-p "Read\\|abcdef\\|secret" text))))
+      (delete-file file))))
+
+(ert-deftest claude-code-ide-test-history-same-speaker-shares-heading ()
+  (let ((file (make-temp-file "cci-transcript" nil ".jsonl")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"one\"}]}}\n"
+                    "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"r\"}]}}\n"
+                    "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"two\"}]}}\n"))
+          (let ((text (substring-no-properties
+                       (claude-code-ide-history--render-file file))))
+            (should (equal text "Claude\none\n\ntwo"))))
       (delete-file file))))
 
 (ert-deftest claude-code-ide-test-history-transcript-file ()
@@ -4791,6 +4887,21 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
             (should (equal (claude-code-ide-history-transcript-file "/tmp/my.proj/" "zzz") new))
             (should (equal (claude-code-ide-history-transcript-file "/tmp/my.proj/") new))))
       (delete-directory config t))))
+
+;; A wrapper command may keep its data in another ~/.claude* directory
+(ert-deftest claude-code-ide-test-history-searches-all-config-dirs ()
+  (let* ((home (make-temp-file "cci-home" t))
+         (process-environment (cons (concat "HOME=" home) process-environment))
+         (claude-code-ide-history-config-directory nil))
+    (unwind-protect
+        (let* ((dir (claude-code-ide-history--projects-directory
+                     "/tmp/p" (expand-file-name ".claude-work" home)))
+               (file (expand-file-name "id9.jsonl" dir)))
+          (make-directory dir t)
+          (write-region "" nil file)
+          (should (equal (claude-code-ide-history-transcript-file "/tmp/p" "id9") file))
+          (should (equal (claude-code-ide-history-transcript-file "/tmp/p") file)))
+      (delete-directory home t))))
 
 (ert-deftest claude-code-ide-test-history-build-command-session-id ()
   (let ((claude-code-ide--pending-transcript-id "abc-123"))
@@ -4821,7 +4932,7 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
             (claude-code-ide-toggle-history)
             (setq win-buf (window-buffer))
             (set-buffer win-buf)
-            (should (derived-mode-p 'claude-code-ide-history-mode))
+            (should claude-code-ide-history-mode)
             (should (string-match-p "hello there" (buffer-string)))
             (should buffer-read-only)
             (claude-code-ide-toggle-history)

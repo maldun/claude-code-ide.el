@@ -615,23 +615,27 @@ from the window where it was initially created."
 This function binds:
 - M-RET (Alt-Return) to insert a newline
 - C-<escape> to send escape
-- C-c C-x to drop the file or selection shown in the prompt"
+- C-c C-x to drop the file or selection shown in the prompt
+- C-c C-v to toggle the readable history buffer"
   (cond
    ((eq claude-code-ide-terminal-backend 'vterm)
     ;; For vterm, we set up local keybindings in vterm-mode-map
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape)
-    (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection))
+    (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection)
+    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history))
    ((eq claude-code-ide-terminal-backend 'eat)
     ;; For eat, we need to modify the semi-char mode map which is the default
     ;; We use local-set-key to make it buffer-local
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape)
-    (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection))
+    (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection)
+    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history))
    ((eq claude-code-ide-terminal-backend 'ghostel)
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape)
-    (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection))
+    (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection)
+    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history))
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
 
@@ -1169,7 +1173,7 @@ the CLI's full transcript of the session as a normal, searchable Emacs
 buffer.  Call this again from the history buffer to return."
   (interactive)
   (cond
-   ((derived-mode-p 'claude-code-ide-history-mode)
+   ((bound-and-true-p claude-code-ide-history-mode)
     (let ((terminal claude-code-ide-history--terminal))
       (unless (buffer-live-p terminal)
         (user-error "The Claude session of this history has ended"))
@@ -1188,8 +1192,9 @@ buffer.  Call this again from the history buffer to return."
 ;;;###autoload
 (defun claude-code-ide-switch-cli (command)
   "Use COMMAND as the Claude Code CLI for sessions started from now on.
-Interactively, choose from `claude-code-ide-cli-commands'.  Running
-sessions keep the account they were started with."
+Interactively, choose from `claude-code-ide-cli-commands'.  A running
+session keeps the command it was started with, so interactively this
+also offers to restart the session of the current project with COMMAND."
   (interactive
    (list (completing-read
           (format "Claude command (now %s): " claude-code-ide-cli-path)
@@ -1201,7 +1206,33 @@ sessions keep the account they were started with."
   (setq claude-code-ide-cli-path command)
   ;; The availability result is cached for the old command.
   (claude-code-ide--detect-cli)
-  (message "Claude Code CLI: %s (applies to new sessions)" command))
+  (message "Claude Code CLI: %s (applies to new sessions)" command)
+  (when (called-interactively-p 'any)
+    (claude-code-ide--offer-restart command)))
+
+(defun claude-code-ide--offer-restart (command)
+  "Ask whether to restart the current session with the CLI COMMAND."
+  (when-let* ((session (let ((current-prefix-arg nil))
+                         (claude-code-ide--resolve-session
+                          'prompt "Restart which Claude instance? "))))
+    (when (y-or-n-p (format "Restart Claude session %s with %s now? "
+                            (claude-code-ide--session-display-name session)
+                            command))
+      (claude-code-ide--restart-session session))))
+
+(defun claude-code-ide--restart-session (session)
+  "Stop SESSION and start a fresh instance with the same name and directory.
+The new instance uses the current `claude-code-ide-cli-path'.  The old
+conversation is not continued: another account or command keeps its
+conversations elsewhere."
+  (let ((default-directory (claude-code-ide-mcp-session-project-dir session))
+        (name (claude-code-ide-mcp-session-instance-name session))
+        (buffer (claude-code-ide-mcp-session-buffer session))
+        (current-prefix-arg nil))
+    (if (buffer-live-p buffer)
+        (kill-buffer buffer)
+      (claude-code-ide--cleanup-session session))
+    (claude-code-ide--start-session nil nil (list name))))
 
 (defun claude-code-ide--detect-cli ()
   "Detect if Claude Code CLI is available."
@@ -1502,10 +1533,12 @@ Signals an error if terminal fails to initialize."
              (ignore-errors (kill-buffer created-buffer))))
          (signal (car err) (cdr err)))))))
 
-(defun claude-code-ide--start-session (&optional continue resume)
+(defun claude-code-ide--start-session (&optional continue resume name-override)
   "Start a new Claude Code instance for the current project.
 If CONTINUE is non-nil, start Claude with the -c (continue) flag.
 If RESUME is non-nil, start Claude with the -r (resume) flag.
+NAME-OVERRIDE, a list (NAME), fixes the instance name without prompting;
+NAME may be nil for the unnamed instance.
 
 Always creates a new instance; a project may run any number of them
 concurrently.  When the project already has instances (or with a
@@ -1528,9 +1561,11 @@ This function handles:
   (let* ((working-dir (claude-code-ide--get-working-directory))
          ;; Additional instances get an optional name; a prefix argument
          ;; offers the prompt for the first instance too
-         (instance-name (when (or (claude-code-ide-mcp--sessions-for-project working-dir)
-                                  current-prefix-arg)
-                          (claude-code-ide--read-instance-name working-dir)))
+         (instance-name (cond
+                         (name-override (car name-override))
+                         ((or (claude-code-ide-mcp--sessions-for-project working-dir)
+                              current-prefix-arg)
+                          (claude-code-ide--read-instance-name working-dir))))
          ;; A live instance may already own the base name — e.g. two
          ;; projects sharing a basename both render as *claude-code[proj]*.
          ;; Uniquify instead of clobbering or refusing.
