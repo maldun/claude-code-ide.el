@@ -45,6 +45,8 @@
 (declare-function claude-code-ide-send-prompt "claude-code-ide" (&optional prompt session))
 (declare-function claude-code-ide-send-escape "claude-code-ide" ())
 (declare-function claude-code-ide-insert-newline "claude-code-ide" ())
+(declare-function claude-code-ide-force-send "claude-code-ide" ())
+(declare-function claude-code-ide-redraw "claude-code-ide" ())
 (declare-function claude-code-ide-toggle-history "claude-code-ide" ())
 (declare-function claude-code-ide-toggle "claude-code-ide" (&optional pick))
 (declare-function claude-code-ide-show-all "claude-code-ide" (&optional all-projects))
@@ -351,7 +353,9 @@
     ("x" "Clear editor context" claude-code-ide-clear-selection)
     ("p" "Send prompt from minibuffer" claude-code-ide-send-prompt)
     ("e" "Send escape key" claude-code-ide-send-escape)
-    ("n" "Insert newline" claude-code-ide-insert-newline)]
+    ("n" "Insert newline" claude-code-ide-insert-newline)
+    ("S" "Force-send prompt (C-x C-s)" claude-code-ide-force-send)
+    ("D" "Redraw scrambled terminal" claude-code-ide-redraw)]
    ["Submenus"
     ("C" "Configuration" claude-code-ide-config-menu)
     ("d" "Debugging" claude-code-ide-debug-menu)]])

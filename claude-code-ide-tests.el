@@ -3425,6 +3425,25 @@ RESULT is the list `claude-code-ide-mcp-imenu-list-symbols' returns."
       (should (eq #'claude-code-ide-send-escape
                   (lookup-key (current-local-map) (kbd "C-<escape>")))))))
 
+(ert-deftest claude-code-ide-test-force-send-command ()
+  "The command binds to C-c C-s and sends C-x C-s to the terminal."
+  (dolist (backend '(vterm eat ghostel))
+    (with-temp-buffer
+      (use-local-map (make-sparse-keymap))
+      (let ((claude-code-ide-terminal-backend backend))
+        (claude-code-ide--setup-terminal-keybindings))
+      (should (eq #'claude-code-ide-force-send
+                  (lookup-key (current-local-map) (kbd "C-c C-s"))))))
+  (let ((sent nil)
+        (session (claude-code-ide-tests--make-session "/tmp/claude-force-send/")))
+    (setf (claude-code-ide-mcp-session-buffer session) (current-buffer))
+    (cl-letf (((symbol-function 'claude-code-ide--resolve-session)
+               (lambda (&rest _) session))
+              ((symbol-function 'claude-code-ide--terminal-send-string)
+               (lambda (string) (setq sent string))))
+      (claude-code-ide-force-send)
+      (should (equal sent "\C-x\C-s")))))
+
 (ert-deftest claude-code-ide-test-clear-selection-command ()
   "The command clears the resolved instance and refuses a disconnected one."
   (claude-code-ide-tests--clear-processes)
@@ -4821,6 +4840,51 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
 (ert-deftest claude-code-ide-test-history-key-bound-in-history-map ()
   (should (eq (lookup-key claude-code-ide-history-mode-map (kbd "C-c C-v"))
               'claude-code-ide-toggle-history)))
+
+(ert-deftest claude-code-ide-test-redraw-nudges-size-then-restores ()
+  (let* ((buffer (generate-new-buffer " *cci-redraw*"))
+         (session (make-claude-code-ide-mcp-session :buffer buffer
+                                                    :project-dir "/tmp/p/"))
+         (sizes nil) (sent nil) (timer-fn nil))
+    (unwind-protect
+        (save-window-excursion
+          (set-window-buffer (selected-window) buffer)
+          (cl-letf (((symbol-function 'claude-code-ide--resolve-session)
+                     (lambda (&rest _) session))
+                    ((symbol-function 'get-buffer-process) (lambda (_) 'proc))
+                    ((symbol-function 'process-live-p) (lambda (_) t))
+                    ((symbol-function 'set-process-window-size)
+                     (lambda (_p h w) (push (list h w) sizes)))
+                    ((symbol-function 'run-with-timer)
+                     (lambda (_s _r fn) (setq timer-fn fn)))
+                    ((symbol-function 'claude-code-ide--sync-terminal-dimensions)
+                     (lambda (&rest _) (push 'synced sizes)))
+                    ((symbol-function 'claude-code-ide--terminal-send-string)
+                     (lambda (str) (push str sent))))
+            (claude-code-ide-redraw)
+            ;; Shrunk by one column immediately, nothing sent yet
+            (should (= (cadr (car sizes))
+                       (1- (window-body-width (selected-window)))))
+            (should-not sent)
+            (funcall timer-fn)
+            (should (eq (car sizes) 'synced))
+            (should (equal sent '("\C-l")))))
+      (kill-buffer buffer))))
+
+(ert-deftest claude-code-ide-test-put-buffer-in-dedicated-window ()
+  (let ((a (generate-new-buffer " *cci-a*"))
+        (b (generate-new-buffer " *cci-b*")))
+    (unwind-protect
+        (save-window-excursion
+          (let ((window (selected-window)))
+            (set-window-buffer window a)
+            (set-window-dedicated-p window t)
+            (claude-code-ide--put-buffer-in-window window b)
+            (should (eq (window-buffer window) b))
+            (should (eq (window-dedicated-p window) t))
+            (set-window-dedicated-p window nil)))
+      (kill-buffer a)
+      (kill-buffer b))))
 
 (ert-deftest claude-code-ide-test-history-generate-id ()
   (should (string-match-p

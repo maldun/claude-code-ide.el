@@ -239,6 +239,17 @@ display-buffer behavior."
   :type 'boolean
   :group 'claude-code-ide)
 
+(defcustom claude-code-ide-window-dedication 'weak
+  "How firmly the Claude side window is tied to its terminal buffer.
+`weak' (default) keeps other buffers from being displayed there
+automatically, yet lets you switch the window to another buffer with
+`switch-to-buffer'; the Claude process keeps running in the background
+and `claude-code-ide-toggle' or `claude-code-ide-switch-to-buffer' brings
+it back.  `strong' makes Emacs refuse every other buffer in that window."
+  :type '(choice (const :tag "Weak: you may switch buffers" weak)
+                 (const :tag "Strong: window is locked" strong))
+  :group 'claude-code-ide)
+
 (defcustom claude-code-ide-terminal-backend 'vterm
   "Terminal backend to use for Claude Code sessions.
 Can be `vterm', `eat', or `ghostel'.  The vterm backend is the default
@@ -616,26 +627,30 @@ This function binds:
 - M-RET (Alt-Return) to insert a newline
 - C-<escape> to send escape
 - C-c C-x to drop the file or selection shown in the prompt
-- C-c C-v to toggle the readable history buffer"
+- C-c C-v to toggle the readable history buffer
+- C-c C-s to force-send the prompt (the CLI's C-x C-s, which Emacs reserves)"
   (cond
    ((eq claude-code-ide-terminal-backend 'vterm)
     ;; For vterm, we set up local keybindings in vterm-mode-map
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape)
     (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection)
-    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history))
+    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history)
+    (local-set-key (kbd "C-c C-s") #'claude-code-ide-force-send))
    ((eq claude-code-ide-terminal-backend 'eat)
     ;; For eat, we need to modify the semi-char mode map which is the default
     ;; We use local-set-key to make it buffer-local
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape)
     (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection)
-    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history))
+    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history)
+    (local-set-key (kbd "C-c C-s") #'claude-code-ide-force-send))
    ((eq claude-code-ide-terminal-backend 'ghostel)
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape)
     (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection)
-    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history))
+    (local-set-key (kbd "C-c C-v") #'claude-code-ide-toggle-history)
+    (local-set-key (kbd "C-c C-s") #'claude-code-ide-force-send))
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
 
@@ -1071,7 +1086,9 @@ If `claude-code-ide-focus-on-open' is non-nil, the window is selected."
     ;; Dedicate every Claude side window so unrelated display-buffer calls
     ;; don't reuse a visible instance's window
     (when (and window claude-code-ide-use-side-window)
-      (set-window-dedicated-p window t))
+      (set-window-dedicated-p window (if (eq claude-code-ide-window-dedication 'strong)
+                                         t
+                                       'weak)))
     ;; Keep the side window's width (left/right) or height (top/bottom)
     ;; through frame resizes and `balance-windows', so the terminal is not
     ;; resized and reflowed by unrelated window changes.  Dragging the
@@ -1164,6 +1181,14 @@ hook signals wrong-type-argument that way)."
 
 ;;; History buffer
 
+(defun claude-code-ide--put-buffer-in-window (window buffer)
+  "Show BUFFER in WINDOW even when WINDOW is dedicated, keeping the dedication."
+  (let ((dedicated (window-dedicated-p window)))
+    (set-window-dedicated-p window nil)
+    (unwind-protect
+        (set-window-buffer window buffer)
+      (set-window-dedicated-p window dedicated))))
+
 ;;;###autoload
 (defun claude-code-ide-toggle-history ()
   "Switch between a Claude terminal buffer and its readable history buffer.
@@ -1177,14 +1202,14 @@ buffer.  Call this again from the history buffer to return."
     (let ((terminal claude-code-ide-history--terminal))
       (unless (buffer-live-p terminal)
         (user-error "The Claude session of this history has ended"))
-      (set-window-buffer (selected-window) terminal)))
+      (claude-code-ide--put-buffer-in-window (selected-window) terminal)))
    ((claude-code-ide--buffer-session)
     (let* ((session (claude-code-ide--buffer-session))
            (history (claude-code-ide-history-buffer
                      (current-buffer)
                      (claude-code-ide-mcp-session-project-dir session)
                      claude-code-ide--transcript-id)))
-      (set-window-buffer (selected-window) history)))
+      (claude-code-ide--put-buffer-in-window (selected-window) history)))
    (t (user-error "Not in a Claude Code buffer"))))
 
 ;;; CLI Detection
@@ -1894,6 +1919,45 @@ Inside a Claude terminal buffer it always targets that instance."
     (if-let* ((buffer (and session (claude-code-ide-mcp-session-buffer session))))
         (with-current-buffer buffer
           (claude-code-ide--terminal-send-escape))
+      (user-error "No Claude Code session for this project"))))
+
+;;;###autoload
+(defun claude-code-ide-redraw ()
+  "Force a Claude Code terminal to repaint when its display is scrambled.
+Resizes the terminal by one column and back, which makes the CLI repaint
+its whole screen, then sends Ctrl-L.  Inside a Claude terminal buffer it
+always targets that instance."
+  (interactive)
+  (let* ((session (claude-code-ide--resolve-session 'auto "Redraw Claude instance: "))
+         (buffer (and session (claude-code-ide-mcp-session-buffer session))))
+    (unless (and buffer (buffer-live-p buffer))
+      (user-error "No Claude Code session for this project"))
+    (let ((window (get-buffer-window buffer t))
+          (proc (get-buffer-process buffer)))
+      (when (and window proc (process-live-p proc))
+        ;; A resize to the same size sends no signal, so shrink first
+        (set-process-window-size proc (window-body-height window)
+                                 (max 1 (1- (window-body-width window))))
+        (run-with-timer
+         0.15 nil
+         (lambda ()
+           (when (and (buffer-live-p buffer) (window-live-p window))
+             (claude-code-ide--sync-terminal-dimensions buffer window)
+             (with-current-buffer buffer
+               (claude-code-ide--terminal-send-string "\C-l")))))))
+    (message "Redrawing %s" (claude-code-ide--session-display-name session))))
+
+;;;###autoload
+(defun claude-code-ide-force-send ()
+  "Send the CLI's C-x C-s (force-send the prompt) to a Claude Code terminal.
+Emacs reserves C-x C-s for saving buffers, so the key sequence cannot be
+typed inside the terminal buffer; this command sends it directly.
+Inside a Claude terminal buffer it always targets that instance."
+  (interactive)
+  (let ((session (claude-code-ide--resolve-session 'auto "Force-send in Claude instance: ")))
+    (if-let* ((buffer (and session (claude-code-ide-mcp-session-buffer session))))
+        (with-current-buffer buffer
+          (claude-code-ide--terminal-send-string "\C-x\C-s"))
       (user-error "No Claude Code session for this project"))))
 
 ;;;###autoload
