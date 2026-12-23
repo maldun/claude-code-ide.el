@@ -4833,6 +4833,53 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
       (should (plist-get (get-text-property pos 'face text) :foreground)))
     (should-not (get-text-property (string-search "end" text) 'face text))))
 
+(ert-deftest claude-code-ide-test-history-style-table ()
+  (let ((text (substring-no-properties
+               (claude-code-ide-history--style-markdown
+                "before\n| Name | `Val` |\n|---|:-:|\n| a | **bb** |\n| ccc | d |\nafter"))))
+    (should (equal text
+                   (concat "before\n"
+                           "┌──────┬─────┐\n"
+                           "│ Name │ Val │\n"
+                           "├──────┼─────┤\n"
+                           "│ a    │ bb  │\n"
+                           "│ ccc  │ d   │\n"
+                           "└──────┴─────┘\n"
+                           "after")))))
+
+(ert-deftest claude-code-ide-test-history-style-lists-quotes-rules ()
+  (should (equal (substring-no-properties
+                  (claude-code-ide-history--style-markdown
+                   "- one\n  * two\n> quoted\n---\na | b"))
+                 (concat "• one\n  • two\n▎ quoted\n" (make-string 40 ?─)
+                         "\na | b"))))
+
+(ert-deftest claude-code-ide-test-history-auto-refresh ()
+  "A visible history buffer re-renders when its transcript changes."
+  (let* ((file (make-temp-file "cci-transcript" nil ".jsonl"))
+         (buffer (generate-new-buffer " *cci-history*"))
+         (claude-code-ide-history-auto-refresh nil)
+         (refreshed 0))
+    (unwind-protect
+        (with-current-buffer buffer
+          (setq claude-code-ide-history--file file)
+          (cl-letf (((symbol-function 'claude-code-ide-history-refresh)
+                     (lambda ()
+                       (cl-incf refreshed)
+                       (setq claude-code-ide-history--stamp
+                             (claude-code-ide-history--file-stamp file))))
+                    ((symbol-function 'get-buffer-window) (lambda (&rest _) t)))
+            (claude-code-ide-history--auto-refresh buffer)
+            (should (= refreshed 1))
+            ;; Unchanged file: no re-render
+            (claude-code-ide-history--auto-refresh buffer)
+            (should (= refreshed 1))
+            (write-region "{}\n" nil file)
+            (claude-code-ide-history--auto-refresh buffer)
+            (should (= refreshed 2))))
+      (kill-buffer buffer)
+      (delete-file file))))
+
 (ert-deftest claude-code-ide-test-history-terminal-color ()
   (should (stringp (claude-code-ide-history--terminal-color "blue" "#000000")))
   (should (equal (claude-code-ide-history--terminal-color "no-such-color" "#123456")

@@ -50,6 +50,13 @@ the terminal's palette.  Re-render a history buffer with `g' to apply."
                  (string :tag "Other color name"))
   :group 'claude-code-ide-history)
 
+(defcustom claude-code-ide-history-auto-refresh 2
+  "Seconds between checks for new transcript content in a visible history.
+The history buffer re-renders itself when the transcript has changed,
+so recent messages show up without pressing g.  Nil disables it."
+  :type '(choice (const :tag "Off" nil) number)
+  :group 'claude-code-ide-history)
+
 (defcustom claude-code-ide-history-show-thinking nil
   "Whether the detailed history view includes the model's thinking blocks."
   :type 'boolean
@@ -196,23 +203,104 @@ then the built-in ANSI faces, so the history matches the terminal."
     (push (substring line pos) parts)
     (apply #'concat (nreverse parts))))
 
+(defun claude-code-ide-history--table-line-p (line)
+  "Return non-nil if LINE looks like a row of a markdown table."
+  (string-match-p "\\`[ \t]*|.*|[ \t]*\\'" line))
+
+(defun claude-code-ide-history--table-cells (line)
+  "Return the trimmed cell strings of the table row LINE."
+  (let ((inner (string-trim line "[ \t]*|" "|[ \t]*")))
+    (mapcar #'string-trim (split-string inner "|"))))
+
+(defun claude-code-ide-history--table-separator-p (line)
+  "Return non-nil if LINE is the |---|---| row under a table header."
+  (string-match-p "\\`[ \t]*|?[ \t]*:?-+:?[ \t]*\\(|[ \t]*:?-+:?[ \t]*\\)*|?[ \t]*\\'"
+                  line))
+
+(defun claude-code-ide-history--render-table (rows)
+  "Return ROWS (lists of cell strings, header first) as a boxed table."
+  (let* ((rows (mapcar (lambda (row)
+                         (mapcar #'claude-code-ide-history--style-inline row))
+                       rows))
+         (ncols (apply #'max (mapcar #'length rows)))
+         (widths (cl-loop for i below ncols
+                          collect (apply #'max 1
+                                         (mapcar (lambda (row)
+                                                   (string-width (or (nth i row) "")))
+                                                 rows))))
+         (dim (claude-code-ide-history--face 'dim)))
+    (cl-flet ((rule (left mid right)
+                (propertize
+                 (concat left
+                         (mapconcat (lambda (w) (make-string (+ w 2) ?─))
+                                    widths mid)
+                         right)
+                 'face dim))
+              (row-line (row bold)
+                (let ((bar (propertize "│" 'face dim)))
+                  (concat bar
+                          (mapconcat
+                           (lambda (i)
+                             (let* ((cell (or (nth i row) ""))
+                                    (cell (if bold
+                                              (propertize
+                                               cell 'face (claude-code-ide-history--face 'bold))
+                                            cell)))
+                               (concat " " cell
+                                       (make-string (max 0 (- (nth i widths)
+                                                              (string-width cell)))
+                                                    ?\s)
+                                       " ")))
+                           (number-sequence 0 (1- ncols)) bar)
+                          bar))))
+      (mapconcat
+       #'identity
+       (append (list (rule "┌" "┬" "┐") (row-line (car rows) t)
+                     (rule "├" "┼" "┤"))
+               (mapcar (lambda (row) (row-line row nil)) (cdr rows))
+               (list (rule "└" "┴" "┘")))
+       "\n"))))
+
+(defun claude-code-ide-history--style-line (line)
+  "Style one ordinary markdown LINE: headings, rules, quotes, bullets."
+  (cond
+   ((string-match "\\`#+[ \t]+\\(.*\\)" line)
+    (propertize (match-string 1 line)
+                'face (claude-code-ide-history--face 'bold)))
+   ((string-match-p "\\`[ \t]*\\(?:---+\\|\\*\\*\\*+\\|___+\\)[ \t]*\\'" line)
+    (propertize (make-string 40 ?─) 'face (claude-code-ide-history--face 'dim)))
+   ((string-match "\\`[ \t]*>[ \t]?\\(.*\\)" line)
+    (concat (propertize "▎ " 'face (claude-code-ide-history--face 'dim))
+            (claude-code-ide-history--style-inline (match-string 1 line))))
+   ((string-match "\\`\\([ \t]*\\)[-*+][ \t]+\\(.*\\)" line)
+    (concat (match-string 1 line) "• "
+            (claude-code-ide-history--style-inline (match-string 2 line))))
+   (t (claude-code-ide-history--style-inline line))))
+
 (defun claude-code-ide-history--style-markdown (text)
   "Return TEXT with its markdown shown the way the terminal shows it.
 Headings are bold, `code` and fenced blocks are blue, **bold** is
-bold; the markers themselves are dropped so copying yields clean text."
-  (let ((in-fence nil) lines)
-    (dolist (line (split-string text "\n"))
-      (cond
-       ((string-match-p "\\`[ \t]*```" line)
-        (setq in-fence (not in-fence)))
-       (in-fence
-        (push (propertize line 'face (claude-code-ide-history--face 'code))
-              lines))
-       ((string-match "\\`#+[ \t]+\\(.*\\)" line)
-        (push (propertize (match-string 1 line)
-                          'face (claude-code-ide-history--face 'bold))
-              lines))
-       (t (push (claude-code-ide-history--style-inline line) lines))))
+bold, tables are drawn as boxes, bullets, quotes and rules get their
+glyphs; the markers themselves are dropped so copying yields clean text."
+  (let ((in-fence nil) (todo (split-string text "\n")) lines)
+    (while todo
+      (let ((line (pop todo)))
+        (cond
+         ((string-match-p "\\`[ \t]*```" line)
+          (setq in-fence (not in-fence)))
+         (in-fence
+          (push (propertize line 'face (claude-code-ide-history--face 'code))
+                lines))
+         ;; A table: header row, separator row, then body rows
+         ((and (claude-code-ide-history--table-line-p line)
+               todo (claude-code-ide-history--table-separator-p (car todo)))
+          (pop todo)
+          (let ((rows (list (claude-code-ide-history--table-cells line))))
+            (while (and todo (claude-code-ide-history--table-line-p (car todo)))
+              (push (claude-code-ide-history--table-cells (pop todo)) rows))
+            (push (claude-code-ide-history--render-table (nreverse rows))
+                  lines)))
+         (t (push (claude-code-ide-history--style-line line) lines)))))
     (mapconcat #'identity (nreverse lines) "\n")))
 
 (defun claude-code-ide-history--dim (text)
@@ -340,6 +428,45 @@ entries of the same speaker share one heading."
   (setq-local revert-buffer-function
               (lambda (&rest _) (claude-code-ide-history-refresh))))
 
+;; Seen state of the transcript, to skip re-rendering an unchanged file
+(defvar-local claude-code-ide-history--stamp nil
+  "Size and mtime of the transcript when it was last rendered.")
+
+(defvar-local claude-code-ide-history--timer nil
+  "Timer that refreshes this history buffer when the transcript grows.")
+
+(defun claude-code-ide-history--file-stamp (file)
+  "Return a value that changes when FILE does, or nil."
+  (when-let* ((attrs (file-attributes file)))
+    (cons (file-attribute-size attrs) (file-attribute-modification-time attrs))))
+
+(defun claude-code-ide-history--auto-refresh (buffer)
+  "Refresh history BUFFER if it is visible and its transcript changed."
+  (if (not (buffer-live-p buffer))
+      nil
+    (with-current-buffer buffer
+      (when (and (get-buffer-window buffer t)
+                 claude-code-ide-history--file
+                 (not (equal claude-code-ide-history--stamp
+                             (claude-code-ide-history--file-stamp
+                              claude-code-ide-history--file))))
+        (condition-case nil (claude-code-ide-history-refresh) (error nil))))))
+
+(defun claude-code-ide-history--start-timer ()
+  "Start the auto-refresh timer of the current history buffer."
+  (when (and claude-code-ide-history-auto-refresh
+             (not (timerp claude-code-ide-history--timer)))
+    (let ((buffer (current-buffer)))
+      (setq claude-code-ide-history--timer
+            (run-with-timer claude-code-ide-history-auto-refresh
+                            claude-code-ide-history-auto-refresh
+                            #'claude-code-ide-history--auto-refresh buffer)))
+    (add-hook 'kill-buffer-hook
+              (lambda ()
+                (when (timerp claude-code-ide-history--timer)
+                  (cancel-timer claude-code-ide-history--timer)))
+              nil t)))
+
 (defun claude-code-ide-history--setup-buffer ()
   "Make the current buffer a read-only history buffer.
 Must run before buffer-local state is set, as a major mode resets it."
@@ -362,6 +489,8 @@ Point stays where it was, or follows the end if it was at the end."
          (old-point (point))
          (inhibit-read-only t))
     (claude-code-ide-history--update-header)
+    (setq claude-code-ide-history--stamp
+          (claude-code-ide-history--file-stamp claude-code-ide-history--file))
     (erase-buffer)
     (insert text)
     (when (string-empty-p text)
@@ -402,6 +531,7 @@ PROJECT-DIR and ID locate the transcript."
       (with-current-buffer buffer
         (unless claude-code-ide-history-mode
           (claude-code-ide-history--setup-buffer)
+          (claude-code-ide-history--start-timer)
           (setq claude-code-ide-history--show-detail
                 claude-code-ide-history-detailed))
         (setq claude-code-ide-history--terminal terminal
