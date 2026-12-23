@@ -75,6 +75,7 @@
 (defvar eat-term-name)
 (defvar vterm--process)
 (defvar vterm-copy-mode)
+(defvar vterm-max-scrollback)
 (defvar ghostel-set-title-function)
 (defvar ghostel-enable-title-tracking)
 (defvar ghostel-kill-buffer-on-exit)
@@ -291,6 +292,16 @@ the terminal backend is `ghostel'."
                  (const :tag "Leave global default" nil))
   :group 'claude-code-ide)
 
+(defcustom claude-code-ide-classic-renderer t
+  "Make Claude Code draw on the terminal's normal screen.
+When non-nil, sets CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1.  Claude
+Code otherwise uses the alternate screen, which has no scrollback, so
+the terminal buffer never holds more than one window of text.  Has no
+effect when `claude-code-ide-no-flicker' is non-nil.  Takes effect for
+sessions started afterwards."
+  :type 'boolean
+  :group 'claude-code-ide)
+
 (defcustom claude-code-ide-no-flicker nil
   "Enable Claude Code's flicker-free terminal renderer.
 When non-nil, sets CLAUDE_CODE_NO_FLICKER=1 which activates an
@@ -309,6 +320,16 @@ Applies to the vterm, eat and ghostel backends and takes effect when
 the first Claude Code instance starts.
 See: https://github.com/anthropics/claude-code/issues/1422"
   :type 'boolean
+  :group 'claude-code-ide)
+
+(defcustom claude-code-ide-vterm-max-scrollback 20000
+  "Number of scrollback lines vterm keeps for Claude Code buffers.
+The vterm default of 1000 lines is quickly exceeded by long answers
+and tables, which then vanish from the buffer.  vterm accepts at most
+100000.  Nil keeps the value of `vterm-max-scrollback'.  Takes effect
+for terminals started afterwards."
+  :type '(choice (const :tag "Use vterm default" nil)
+                 (integer :tag "Lines"))
   :group 'claude-code-ide)
 
 (defcustom claude-code-ide-vterm-anti-flicker t
@@ -1434,8 +1455,10 @@ Signals an error if terminal fails to initialize."
          (env-vars (append (list (format "CLAUDE_CODE_SSE_PORT=%d" port)
                                  "TERM_PROGRAM=emacs"
                                  "FORCE_CODE_TERMINAL=true")
-                           (when claude-code-ide-no-flicker
-                             (list "CLAUDE_CODE_NO_FLICKER=1")))))
+                           (cond (claude-code-ide-no-flicker
+                                  (list "CLAUDE_CODE_NO_FLICKER=1"))
+                                 (claude-code-ide-classic-renderer
+                                  (list "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1"))))))
     ;; Log the command for debugging
     (claude-code-ide-debug "Starting Claude with command: %s" claude-cmd)
     (claude-code-ide-debug "Working directory: %s" working-dir)
@@ -1454,6 +1477,11 @@ Signals an error if terminal fails to initialize."
             (let* ((vterm-buffer-name buffer-name)
                    ;; Set vterm-shell to run Claude directly
                    (vterm-shell claude-cmd)
+                   ;; Keep long answers and tables in the scrollback
+                   (vterm-max-scrollback
+                    (if claude-code-ide-vterm-max-scrollback
+                        (min 100000 claude-code-ide-vterm-max-scrollback)
+                      (bound-and-true-p vterm-max-scrollback)))
                    ;; vterm uses vterm-environment for passing env vars
                    (vterm-environment (append env-vars vterm-environment)))
               ;; Create vterm buffer without switching to it
