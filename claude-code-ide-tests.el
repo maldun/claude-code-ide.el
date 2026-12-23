@@ -3444,6 +3444,15 @@ RESULT is the list `claude-code-ide-mcp-imenu-list-symbols' returns."
       (claude-code-ide-force-send)
       (should (equal sent "\C-x\C-s")))))
 
+(ert-deftest claude-code-ide-test-requirement-menu-availability ()
+  "The requirement submenu is offered only when requirement-mode is loaded."
+  (require 'claude-code-ide-transient)
+  (should (fboundp 'claude-code-ide-requirement-menu))
+  (cl-letf (((symbol-function 'requirement-dashboard) #'ignore))
+    (should (claude-code-ide--requirement-mode-available-p)))
+  (unless (locate-library "requirement-mode")
+    (should-not (claude-code-ide--requirement-mode-available-p))))
+
 (ert-deftest claude-code-ide-test-clear-selection-command ()
   "The command clears the resolved instance and refuses a disconnected one."
   (claude-code-ide-tests--clear-processes)

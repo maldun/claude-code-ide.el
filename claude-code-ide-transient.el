@@ -45,6 +45,29 @@
 (declare-function claude-code-ide-send-prompt "claude-code-ide" (&optional prompt session))
 (declare-function claude-code-ide-send-escape "claude-code-ide" ())
 (declare-function claude-code-ide-insert-newline "claude-code-ide" ())
+(declare-function requirement-dashboard "requirement-mode" (&rest args))
+(declare-function requirement-trace "requirement-mode" (&rest args))
+(declare-function requirement-set-status "requirement-mode" (&rest args))
+(declare-function requirement-cycle-status "requirement-mode" (&rest args))
+(declare-function requirement-add-history "requirement-mode" (&rest args))
+(declare-function requirement-insert-requirement "requirement-mode" (&rest args))
+(declare-function requirement-insert-task "requirement-mode" (&rest args))
+(declare-function requirement-goto-id "requirement-mode" (&rest args))
+(declare-function requirement-find-references "requirement-mode" (&rest args))
+(declare-function requirement-check "requirement-mode" (&rest args))
+(declare-function requirement-run-all-checks "requirement-mode" (&rest args))
+(declare-function requirement-show-phase "requirement-mode" (&rest args))
+(declare-function requirement-toggle-markup "requirement-mode" (&rest args))
+(declare-function requirement-sysml-render "requirement-mode" (&rest args))
+(declare-function requirement-sign "requirement-mode" (&rest args))
+(declare-function requirement-sign-all "requirement-mode" (&rest args))
+(declare-function requirement-check-gates "requirement-mode" (&rest args))
+(declare-function requirement-accept-gates "requirement-mode" (&rest args))
+(declare-function requirement-approve-drafts "requirement-mode" (&rest args))
+(declare-function requirement-launch-claude "requirement-mode" (&rest args))
+(declare-function requirement-enable-claude-tools "requirement-mode" (&rest args))
+(declare-function requirement-disable-claude-tools "requirement-mode" (&rest args))
+(declare-function requirement-end-gate-delegation "requirement-mode" (&rest args))
 (declare-function claude-code-ide-force-send "claude-code-ide" ())
 (declare-function claude-code-ide-redraw "claude-code-ide" ())
 (declare-function claude-code-ide-toggle-history "claude-code-ide" ())
@@ -358,7 +381,47 @@
     ("D" "Redraw scrambled terminal" claude-code-ide-redraw)]
    ["Submenus"
     ("C" "Configuration" claude-code-ide-config-menu)
-    ("d" "Debugging" claude-code-ide-debug-menu)]])
+    ("d" "Debugging" claude-code-ide-debug-menu)
+    ("M" "Requirements" claude-code-ide-requirement-menu
+     :if claude-code-ide--requirement-mode-available-p)]])
+
+(defun claude-code-ide--requirement-mode-available-p ()
+  "Return non-nil when `requirement-mode' is installed and loaded."
+  (fboundp 'requirement-dashboard))
+
+;;;###autoload (autoload 'claude-code-ide-requirement-menu "claude-code-ide-transient" "Requirement mode menu." t)
+(transient-define-prefix claude-code-ide-requirement-menu ()
+  "Menu for the commands of `requirement-mode'."
+  ["Requirement Mode"
+   ["Overview"
+    ("d" "Dashboard" requirement-dashboard)
+    ("t" "Trace" requirement-trace)
+    ("p" "Show phase" requirement-show-phase)
+    ("v" "Render SysML" requirement-sysml-render)
+    ("m" "Toggle markup" requirement-toggle-markup)]
+   ["Edit"
+    ("n" "Insert requirement" requirement-insert-requirement)
+    ("k" "Insert task" requirement-insert-task)
+    ("s" "Set status" requirement-set-status)
+    ("c" "Cycle status" requirement-cycle-status)
+    ("h" "Add history entry" requirement-add-history)]
+   ["Navigate"
+    ("g" "Go to ID" requirement-goto-id)
+    ("f" "Find references" requirement-find-references)]
+   ["Checks"
+    ("l" "Check current file" requirement-check)
+    ("L" "Run all checks" requirement-run-all-checks)
+    ("G" "Check gates" requirement-check-gates)]
+   ["Sign-off"
+    ("S" "Sign" requirement-sign)
+    ("A" "Sign all" requirement-sign-all)
+    ("a" "Accept gates" requirement-accept-gates)
+    ("D" "Approve drafts" requirement-approve-drafts)]
+   ["Claude"
+    ("w" "Launch Claude work" requirement-launch-claude)
+    ("e" "Enable Claude tools" requirement-enable-claude-tools)
+    ("x" "Disable Claude tools" requirement-disable-claude-tools)
+    ("E" "End gate delegation" requirement-end-gate-delegation)]])
 
 (transient-define-prefix claude-code-ide-config-menu ()
   "Claude Code configuration menu."
