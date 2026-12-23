@@ -141,6 +141,7 @@ The easiest way to interact with Claude Code IDE is through the transient menu i
 | =M-x claude-code-ide-rename-session=      | Rename a Claude Code instance                     |
 | =M-x claude-code-ide-switch-to-buffer=    | Switch to a Claude buffer of the project          |
 | =M-x claude-code-ide-list-sessions=       | List all active Claude Code instances and switch  |
+| =M-x claude-code-ide-ensure-session=      | Start an instance only if the project has none    |
 | =M-x claude-code-ide-check-status=        | Check if Claude Code CLI is installed and working |
 | =M-x claude-code-ide-insert-at-mentioned= | Send selected text to Claude prompt               |
 | =M-x claude-code-ide-clear-selection=     | Drop the file/selection shown in Claude's prompt  |
@@ -163,6 +164,8 @@ Claude Code IDE automatically detects your project using Emacs' built-in =projec
 - =M-x claude-code-ide-rename-session= renames an instance later; names show up in buffer names, session lists and prompts.
 - Each instance runs its own MCP server, so cursor/selection context is shared with /every/ instance of the project, while explicit actions (prompts, at-mentions, diffs) target exactly one.
 - Use =claude-code-ide-list-sessions= to see all instances across all projects and switch between them.
+- Lisp code can call =(claude-code-ide-project-sessions)= for the live sessions of the current project (or of a given directory) and =(claude-code-ide-ensure-session)= to start one only when none exists; the latter returns non-nil if it started one.
+- Packages that register MCP tools can set =claude-code-ide-mcp-server-instructions= (a string): the tools server returns it in its =initialize= reply and Claude Code adds it to the session's context. It travels with the MCP connection, so it also reaches sessions that ignore =--append-system-prompt= (observed with Claude Code 2.1.329, where the flag is dropped when the session runs through the background daemon).
 
 Note for =claude-code-ide-continue=: starting a second continued instance in the same directory forks the same "most recent" conversation — that is CLI behavior.
 
