@@ -5161,6 +5161,124 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
       (when (buffer-live-p win-buf) (kill-buffer win-buf))
       (when (buffer-live-p term) (kill-buffer term))
       (delete-directory config t))))
+;; A session that is cleared, continued in the background or moved writes
+;; another transcript than the one it was started with
+(defmacro claude-code-ide-tests--with-moved-history (&rest body)
+  "Run BODY in a history buffer whose session, pid 4711, moved from id1 to id2.
+Binds CONFIG and TERM."
+  (declare (indent 0))
+  `(let* ((config (make-temp-file "cci-config" t))
+          (claude-code-ide-history-config-directory config)
+          (claude-code-ide-history-repair-directory
+           (expand-file-name "repair/" config))
+          (claude-code-ide-history-auto-refresh nil)
+          (term (generate-new-buffer " *cci-term*"))
+          history)
+     (unwind-protect
+         (cl-letf (((symbol-function 'get-buffer-process)
+                    (lambda (b) (and (eq (get-buffer b) term) 'process)))
+                   ((symbol-function 'process-id) (lambda (_) 4711)))
+           (dolist (dir '("projects/-tmp-proj" "projects/-tmp-other" "sessions" "jobs/j1"))
+             (make-directory (expand-file-name dir config) t))
+           (claude-code-ide-tests--write-transcript
+            (expand-file-name "projects/-tmp-proj/id1.jsonl" config))
+           (with-temp-file (expand-file-name "projects/-tmp-other/id2.jsonl" config)
+             (insert "{\"type\":\"user\",\"message\":{\"content\":\"later words\"}}\n"))
+           (with-temp-file (expand-file-name "sessions/4711.json" config)
+             (insert "{\"sessionId\":\"id1\",\"parkedJobId\":\"j1\"}"))
+           (with-temp-file (expand-file-name "jobs/j1/state.json" config)
+             (insert "{\"sessionId\":\"j1\",\"resumeSessionId\":\"id2\"}"))
+           (with-current-buffer term
+             (setq-local claude-code-ide--session 'the-session))
+           (setq history (claude-code-ide-history-buffer term "/tmp/proj" "id1"))
+           (with-current-buffer history ,@body))
+       (when (buffer-live-p history) (kill-buffer history))
+       (kill-buffer term)
+       (delete-directory config t))))
+
+(ert-deftest claude-code-ide-test-history-live-id ()
+  (claude-code-ide-tests--with-moved-history
+    (should (equal (claude-code-ide-history--live-id 4711) "id2"))
+    (should-not (claude-code-ide-history--live-id 1))
+    ;; Without a background job the id of the process itself counts (/clear)
+    (with-temp-file (expand-file-name "sessions/4711.json" config)
+      (insert "{\"sessionId\":\"id3\"}"))
+    (should (equal (claude-code-ide-history--live-id 4711) "id3"))
+    (with-temp-file (expand-file-name "sessions/4711.json" config)
+      (insert "{half"))
+    (should-not (claude-code-ide-history--live-id 4711))))
+
+(ert-deftest claude-code-ide-test-history-follows-moved-session ()
+  (claude-code-ide-tests--with-moved-history
+    (should (string-match-p "later words" (buffer-string)))
+    (should-not claude-code-ide-history--problem)
+    ;; The session moves again: the next check follows it
+    (with-temp-file (expand-file-name "projects/-tmp-proj/id4.jsonl" config)
+      (insert "{\"type\":\"user\",\"message\":{\"content\":\"even later\"}}\n"))
+    (with-temp-file (expand-file-name "jobs/j1/state.json" config)
+      (insert "{\"resumeSessionId\":\"id4\"}"))
+    (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) t)))
+      (claude-code-ide-history--auto-refresh (current-buffer)))
+    (should (string-match-p "even later" (buffer-string)))))
+
+(ert-deftest claude-code-ide-test-history-refresh-reports-problem ()
+  (claude-code-ide-tests--with-moved-history
+    (let (asked sent)
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (text) (setq asked text) t))
+                ((symbol-function 'claude-code-ide-send-prompt)
+                 (lambda (text session) (setq sent (list text session)))))
+        ;; In order: nothing is asked
+        (claude-code-ide-history-refresh t)
+        (should-not asked)
+        ;; The current transcript is missing: the old text stays, the user is told
+        (delete-file (expand-file-name "projects/-tmp-other/id2.jsonl" config))
+        (setq claude-code-ide-history--file
+              (expand-file-name "projects/-tmp-proj/id1.jsonl" config))
+        (claude-code-ide-history-refresh t)
+        (should (string-match-p "hello there" (buffer-string)))
+        (should (string-match-p "PROBLEM" header-line-format))
+        (should asked)
+        (should (eq (cadr sent) 'the-session))
+        (should (string-match-p (regexp-quote (claude-code-ide-history--repair-file))
+                                (car sent)))
+        (should-not (string-match-p "\n" (car sent)))))))
+
+(ert-deftest claude-code-ide-test-history-unreadable-lines ()
+  (claude-code-ide-tests--with-moved-history
+    (let ((file (expand-file-name "projects/-tmp-other/id2.jsonl" config)))
+      ;; A last line without its end is still being written: no problem
+      (write-region "{\"type\":\"us" nil file t)
+      (claude-code-ide-history-refresh)
+      (should-not claude-code-ide-history--problem)
+      (write-region "\n{\"type\":\"mode\"}\n" nil file t)
+      (claude-code-ide-history-refresh)
+      (should (string-match-p "1 lines" claude-code-ide-history--problem))
+      (should (string-match-p "later words" (buffer-string))))))
+
+(ert-deftest claude-code-ide-test-history-repair-file ()
+  (claude-code-ide-tests--with-moved-history
+    (let ((repair (claude-code-ide-history--repair-file)))
+      ;; A chosen transcript wins and stays
+      (claude-code-ide-history-choose-transcript
+       (expand-file-name "projects/-tmp-proj/id1.jsonl" config))
+      (should (string-match-p "hello there" (buffer-string)))
+      ;; Text is shown as it is
+      (write-region "# Told again\nby hand" nil repair)
+      (claude-code-ide-history-refresh)
+      (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                     "Told again\nby hand"))
+      (should-not claude-code-ide-history--problem)
+      ;; A path that leads nowhere is a problem and changes nothing
+      (write-region "/no/such/file.jsonl\n" nil repair)
+      (claude-code-ide-history-refresh)
+      (should claude-code-ide-history--problem)
+      (should (string-match-p "later words" (buffer-string)))
+      (should-error (claude-code-ide-history-choose-transcript "/tmp/x.txt")
+                    :type 'user-error)
+      ;; Forgetting the repair goes back to the search
+      (claude-code-ide-history-choose-transcript nil)
+      (should-not (file-exists-p repair))
+      (should (string-match-p "later words" (buffer-string))))))
 
 (provide 'claude-code-ide-tests)
 

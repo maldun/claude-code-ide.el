@@ -71,6 +71,18 @@ Emacs cannot see."
   :type '(choice (const :tag "Automatic" nil) directory)
   :group 'claude-code-ide-history)
 
+(defcustom claude-code-ide-history-repair-directory
+  (locate-user-emacs-file "claude-code-ide-history/")
+  "Directory of the repair files, one for each session.
+A repair file replaces the automatic search for the transcript.  Its
+only line is the absolute path of a transcript, or its whole content is
+the conversation as markdown."
+  :type 'directory
+  :group 'claude-code-ide-history)
+
+(defvar claude-code-ide--session)
+(declare-function claude-code-ide-send-prompt "claude-code-ide" (&optional prompt session))
+
 ;;; Locating the transcript
 
 (defun claude-code-ide-history--generate-id ()
@@ -126,7 +138,62 @@ transcript of the project."
                          (time-less-p (claude-code-ide-history--mtime b)
                                       (claude-code-ide-history--mtime a))))))))
 
+;; The id given at the start is not enough: the CLI starts a new transcript
+;; after /clear, when a session continues in the background and when it
+;; moves to another directory.  It notes the current one for its process.
+(defun claude-code-ide-history--read-json (file)
+  "Return the JSON object in FILE as an alist, or nil if there is none."
+  (when (file-readable-p file)
+    (condition-case nil
+        (with-temp-buffer
+          (insert-file-contents file)
+          (json-parse-buffer :object-type 'alist :array-type 'list
+                             :null-object nil :false-object nil))
+      (error nil))))
+
+(defun claude-code-ide-history--live-id (pid)
+  "Return the id of the transcript the CLI process PID writes now, or nil.
+If the session continues in the background, it is the one of that job."
+  (cl-some
+   (lambda (config)
+     (when-let* ((state (claude-code-ide-history--read-json
+                         (expand-file-name (format "sessions/%s.json" pid) config))))
+       (let* ((job (alist-get 'parkedJobId state))
+              (job-state (and (stringp job)
+                              (claude-code-ide-history--read-json
+                               (expand-file-name (format "jobs/%s/state.json" job)
+                                                 config)))))
+         (or (alist-get 'resumeSessionId job-state)
+             (alist-get 'sessionId job-state)
+             (alist-get 'sessionId state)))))
+   (claude-code-ide-history--config-directories)))
+
+(defun claude-code-ide-history--find-id (id)
+  "Return the transcript file of the session ID in any project, or nil."
+  (when (and (stringp id) (string-match-p "\\`[[:alnum:]-]+\\'" id))
+    (cl-some (lambda (config)
+               (car (file-expand-wildcards
+                     (expand-file-name (format "projects/*/%s.jsonl" id) config))))
+             (claude-code-ide-history--config-directories))))
+
+(defun claude-code-ide-history--repaired-file (repair)
+  "Return the file to show according to the REPAIR file, or nil.
+That is the transcript it names, or REPAIR itself if it holds text."
+  (when (and repair (file-readable-p repair))
+    (let ((content (with-temp-buffer
+                     (insert-file-contents repair)
+                     (string-trim (buffer-string)))))
+      (cond
+       ((string-empty-p content) nil)
+       ((string-match-p "\\`[~/][^\n]*\\.jsonl\\'" content)
+        (let ((file (expand-file-name content)))
+          (and (file-readable-p file) file)))
+       (t repair)))))
+
 ;;; Rendering
+
+(defvar claude-code-ide-history--unreadable 0
+  "Number of transcript lines the last rendering could not read.")
 
 (defun claude-code-ide-history--truncate (text)
   "Cut TEXT to `claude-code-ide-history-max-tool-output' characters."
@@ -376,6 +443,7 @@ entries of the same speaker share one heading."
     (let ((claude-code-ide-history--detailed detailed)
           (last-role nil)
           chunks)
+      (setq claude-code-ide-history--unreadable 0)
       (goto-char (point-min))
       (while (not (eobp))
         (let ((line (buffer-substring (point) (line-end-position))))
@@ -387,7 +455,10 @@ entries of the same speaker share one heading."
                               (json-parse-string
                                line :object-type 'alist :array-type 'list
                                :null-object nil :false-object nil))
-                           (error nil))))
+                           ;; The CLI may still be writing the last line
+                           (error (unless (= (line-end-position) (point-max))
+                                    (cl-incf claude-code-ide-history--unreadable))
+                                  nil))))
               (let ((role (car rendered)) (body (cdr rendered)))
                 (cond
                  ((null role) (push body chunks))
@@ -410,10 +481,21 @@ entries of the same speaker share one heading."
 (defvar-local claude-code-ide-history--file nil
   "The transcript file this history buffer renders.")
 
+(defvar-local claude-code-ide-history--project-dir nil
+  "The project directory the session of this history was started in.")
+
+(defvar-local claude-code-ide-history--id nil
+  "The transcript id the session of this history was started with.")
+
+(defvar-local claude-code-ide-history--problem nil
+  "What is wrong with the shown history, or nil.")
+
 (defvar claude-code-ide-history-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "g") #'claude-code-ide-history-refresh)
     (define-key map (kbd "d") #'claude-code-ide-history-toggle-detail)
+    (define-key map (kbd "r") #'claude-code-ide-history-request-repair)
+    (define-key map (kbd "o") #'claude-code-ide-history-choose-transcript)
     (define-key map (kbd "q") #'claude-code-ide-toggle-history)
     (define-key map (kbd "C-c C-v") #'claude-code-ide-toggle-history)
     map)
@@ -421,7 +503,9 @@ entries of the same speaker share one heading."
 
 (define-minor-mode claude-code-ide-history-mode
   "Minor mode of the Claude Code history buffer.
-\\<claude-code-ide-history-mode-map>\\[claude-code-ide-history-refresh] reloads it,
+\\<claude-code-ide-history-mode-map>\\[claude-code-ide-history-refresh] reloads and checks it,
+\\[claude-code-ide-history-request-repair] asks the session to repair it,
+\\[claude-code-ide-history-choose-transcript] lets you choose the transcript,
 \\[claude-code-ide-toggle-history] returns to the terminal."
   :lighter " Claude-History"
   :keymap claude-code-ide-history-mode-map
@@ -440,6 +524,50 @@ entries of the same speaker share one heading."
   (when-let* ((attrs (file-attributes file)))
     (cons (file-attribute-size attrs) (file-attribute-modification-time attrs))))
 
+(defun claude-code-ide-history--terminal-live-id ()
+  "Return the id of the transcript the terminal's CLI writes now, or nil."
+  (when-let* ((terminal claude-code-ide-history--terminal)
+              ((buffer-live-p terminal))
+              (process (get-buffer-process terminal))
+              (pid (process-id process)))
+    (claude-code-ide-history--live-id pid)))
+
+(defun claude-code-ide-history--repair-file ()
+  "Return the name of the repair file of this history's session, or nil."
+  (when-let* ((key (or claude-code-ide-history--id
+                       (when-let* ((terminal claude-code-ide-history--terminal)
+                                   ((buffer-live-p terminal))
+                                   (process (get-buffer-process terminal)))
+                         (format "pid-%s" (process-id process))))))
+    (expand-file-name (concat key ".md") claude-code-ide-history-repair-directory)))
+
+(defun claude-code-ide-history--locate ()
+  "Return the file this history should show now.
+The repair file wins, then the transcript the CLI writes now, then the
+file shown so far, then the one the session was started with."
+  (or (claude-code-ide-history--repaired-file (claude-code-ide-history--repair-file))
+      (claude-code-ide-history--find-id (claude-code-ide-history--terminal-live-id))
+      claude-code-ide-history--file
+      (and claude-code-ide-history--project-dir
+           (claude-code-ide-history-transcript-file
+            claude-code-ide-history--project-dir claude-code-ide-history--id))))
+
+(defun claude-code-ide-history--find-problem (file text)
+  "Return what is wrong with TEXT as the history rendered from FILE, or nil."
+  (let ((live (claude-code-ide-history--terminal-live-id))
+        (repair (claude-code-ide-history--repair-file)))
+    (cond
+     ((and repair (file-exists-p repair)
+           (not (claude-code-ide-history--repaired-file repair)))
+      "the repair file names no readable transcript")
+     ((string-empty-p text) "the transcript holds no messages")
+     ((> claude-code-ide-history--unreadable 0)
+      (format "%d lines of the transcript cannot be read"
+              claude-code-ide-history--unreadable))
+     ((and live (not (claude-code-ide-history--repaired-file repair))
+           (not (equal live (file-name-base file))))
+      (format "the session writes to %s, but no such transcript was found" live)))))
+
 (defun claude-code-ide-history--auto-refresh (buffer)
   "Refresh history BUFFER if it is visible and its transcript changed."
   (if (not (buffer-live-p buffer))
@@ -447,9 +575,10 @@ entries of the same speaker share one heading."
     (with-current-buffer buffer
       (when (and (get-buffer-window buffer t)
                  claude-code-ide-history--file
-                 (not (equal claude-code-ide-history--stamp
-                             (claude-code-ide-history--file-stamp
-                              claude-code-ide-history--file))))
+                 (let ((file (claude-code-ide-history--locate)))
+                   (not (and (equal file claude-code-ide-history--file)
+                             (equal claude-code-ide-history--stamp
+                                    (claude-code-ide-history--file-stamp file))))))
         (condition-case nil (claude-code-ide-history-refresh) (error nil))))))
 
 (defun claude-code-ide-history--start-timer ()
@@ -475,37 +604,113 @@ Must run before buffer-local state is set, as a major mode resets it."
   (visual-line-mode 1)
   (claude-code-ide-history-mode 1))
 
-(defun claude-code-ide-history-refresh ()
-  "Re-render the current history buffer from its transcript.
-Point stays where it was, or follows the end if it was at the end."
-  (interactive)
-  (unless (and claude-code-ide-history--file
-               (file-readable-p claude-code-ide-history--file))
-    (user-error "No transcript to read yet"))
-  (let* ((text (claude-code-ide-history--render-file
-                claude-code-ide-history--file
-                claude-code-ide-history--show-detail))
-         (at-end (>= (point) (1- (point-max))))
-         (old-point (point))
-         (inhibit-read-only t))
-    (claude-code-ide-history--update-header)
-    (setq claude-code-ide-history--stamp
-          (claude-code-ide-history--file-stamp claude-code-ide-history--file))
-    (erase-buffer)
-    (insert text)
-    (when (string-empty-p text)
-      (message "No messages in %s yet" claude-code-ide-history--file))
-    (goto-char (if at-end (point-max) (min old-point (point-max))))
-    (dolist (win (get-buffer-window-list (current-buffer) nil t))
-      (set-window-point win (point)))))
+(defun claude-code-ide-history--render (file)
+  "Return FILE as text to show: a transcript, or markdown of a repair file."
+  (if (string-suffix-p ".jsonl" file)
+      (claude-code-ide-history--render-file file claude-code-ide-history--show-detail)
+    (setq claude-code-ide-history--unreadable 0)
+    (claude-code-ide-history--style-markdown
+     (with-temp-buffer
+       (insert-file-contents file)
+       (string-trim (buffer-string))))))
+
+(defun claude-code-ide-history-refresh (&optional check)
+  "Find the transcript of the session again and re-render this buffer.
+Point stays where it was, or follows the end if it was at the end.
+With CHECK, as in interactive use, say whether the history is in order
+and offer to ask the session for a repair if it is not."
+  (interactive (list t))
+  (let ((file (claude-code-ide-history--locate)))
+    (unless (and file (file-readable-p file))
+      (user-error "No transcript to read yet"))
+    (let* ((stamp (claude-code-ide-history--file-stamp file)) ; before reading
+           (text (claude-code-ide-history--render file))
+           (at-end (or (not (equal file claude-code-ide-history--file))
+                       (>= (point) (1- (point-max)))))
+           (old-point (point))
+           (inhibit-read-only t))
+      (setq claude-code-ide-history--file file
+            claude-code-ide-history--stamp stamp
+            claude-code-ide-history--problem
+            (claude-code-ide-history--find-problem file text))
+      (claude-code-ide-history--update-header)
+      (erase-buffer)
+      (insert text)
+      (goto-char (if at-end (point-max) (min old-point (point-max))))
+      (dolist (win (get-buffer-window-list (current-buffer) nil t))
+        (set-window-point win (point))))
+    (when check
+      (if (not claude-code-ide-history--problem)
+          (message "History is in order, last written %s; press r if something is missing"
+                   (format-time-string "%F %T" (claude-code-ide-history--mtime file)))
+        (when (y-or-n-p (format "History problem: %s.  Ask the session to repair it? "
+                                claude-code-ide-history--problem))
+          (claude-code-ide-history-request-repair claude-code-ide-history--problem))))))
+
+(defun claude-code-ide-history--repair-prompt (reason)
+  "Return the one-line request to repair this history because of REASON."
+  (format
+   (concat "The history buffer of this session in Emacs is not right: %s. It shows %s."
+           " Please find the transcript of this conversation (a .jsonl file below the"
+           " folder projects of the CLI data directory) and check that it holds the"
+           " latest messages. Then write one line with its absolute path to %s"
+           " (create the folder if needed). If there is no usable transcript, write the"
+           " conversation itself as markdown to that file. Do not change any transcript."
+           " The history buffer picks the file up by itself, or with g.")
+   reason (or claude-code-ide-history--file "nothing")
+   (claude-code-ide-history--repair-file)))
+
+(defun claude-code-ide-history-request-repair (reason)
+  "Ask the session in the terminal to repair this history because of REASON."
+  (interactive
+   (list (read-string "What is wrong with the history? "
+                      (or claude-code-ide-history--problem "messages are missing"))))
+  (let ((terminal claude-code-ide-history--terminal))
+    (unless (and (buffer-live-p terminal) (get-buffer-process terminal))
+      (user-error "The session of this history has ended; use o to choose a transcript"))
+    (claude-code-ide-send-prompt
+     (replace-regexp-in-string "[\n\r\t ]+" " "
+                               (claude-code-ide-history--repair-prompt reason))
+     (buffer-local-value 'claude-code-ide--session terminal))
+    (message "Asked the session to repair the history")))
+
+(defun claude-code-ide-history-choose-transcript (file)
+  "Show the transcript FILE in this history buffer from now on.
+With a prefix argument, forget the choice or the repair and search again."
+  (interactive
+   (list (unless current-prefix-arg
+           (read-file-name "Transcript: "
+                           (and claude-code-ide-history--file
+                                (file-name-directory claude-code-ide-history--file))
+                           nil t))))
+  (let ((repair (or (claude-code-ide-history--repair-file)
+                    (user-error "The session of this history is not known"))))
+    (cond
+     ((null file)
+      (when (file-exists-p repair) (delete-file repair))
+      (setq claude-code-ide-history--file nil))
+     ((not (string-suffix-p ".jsonl" file))
+      (user-error "Not a transcript (.jsonl): %s" file))
+     (t
+      (make-directory (file-name-directory repair) t)
+      (write-region (concat (expand-file-name file) "\n") nil repair nil 'quiet)))
+    (claude-code-ide-history-refresh)))
 
 (defun claude-code-ide-history--update-header ()
-  "Show the transcript and the current view in the header line."
+  "Show the transcript, the current view and a problem in the header line."
   (setq header-line-format
-        (format " %s view (d: %s) | %s"
-                (if claude-code-ide-history--show-detail "Detailed" "Conversation")
-                (if claude-code-ide-history--show-detail "conversation only" "show tools")
-                claude-code-ide-history--file)))
+        (replace-regexp-in-string
+         "%" "%%"
+         (concat
+          (when claude-code-ide-history--problem
+            (propertize (format " PROBLEM: %s (g: repair) |"
+                                claude-code-ide-history--problem)
+                        'face 'warning))
+          (format " %s view (d: %s) | %s"
+                  (if claude-code-ide-history--show-detail "Detailed" "Conversation")
+                  (if claude-code-ide-history--show-detail
+                      "conversation only" "show tools")
+                  claude-code-ide-history--file)))))
 
 (defun claude-code-ide-history-toggle-detail ()
   "Switch between the conversation-only and the detailed history view.
@@ -520,8 +725,12 @@ answers; the detailed view adds tool calls and their output."
 (defun claude-code-ide-history-buffer (terminal project-dir id)
   "Return the history buffer for TERMINAL, creating it if needed.
 PROJECT-DIR and ID locate the transcript."
-  (let ((file (claude-code-ide-history-transcript-file project-dir id)))
-    (unless file
+  (let ((file (claude-code-ide-history-transcript-file project-dir id))
+        (process (get-buffer-process terminal)))
+    (unless (or file
+                (and process
+                     (claude-code-ide-history--find-id
+                      (claude-code-ide-history--live-id (process-id process)))))
       (user-error "No transcript found yet; send a first message to Claude"))
     (let ((buffer (get-buffer-create
                    (format "*%s history*"
@@ -535,7 +744,10 @@ PROJECT-DIR and ID locate the transcript."
           (setq claude-code-ide-history--show-detail
                 claude-code-ide-history-detailed))
         (setq claude-code-ide-history--terminal terminal
-              claude-code-ide-history--file file)
+              claude-code-ide-history--project-dir project-dir
+              claude-code-ide-history--id id)
+        ;; The refresh replaces it if the session writes another one now
+        (when file (setq claude-code-ide-history--file file))
         (claude-code-ide-history-refresh))
       buffer)))
 
