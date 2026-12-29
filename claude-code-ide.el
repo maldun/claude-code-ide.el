@@ -1412,12 +1412,48 @@ when navigating between terminal and other buffers."
               (goto-char terminal-point)
               (recenter)))))))))
 
+(defun claude-code-ide--split-command-words (string)
+  "Split STRING into words the way a POSIX shell does, without running it.
+Handles backslash escapes, single quotes and double quotes, where a backslash
+inside double quotes escapes only backslash, double quote, dollar and
+backtick.  Operators such as `;' or `|' are ordinary characters: Emacs 31's
+`split-string-shell-command' cuts the line at a quoted or escaped `;', which
+broke system prompts that contain one."
+  (let ((words nil) (cur nil) (i 0) (n (length string)))
+    (while (< i n)
+      (let ((c (aref string i)))
+        (cond
+         ((memq c '(?\s ?\t ?\n))
+          (when cur (push (apply #'string (nreverse cur)) words) (setq cur nil)))
+         ((and (eq c ?\\) (< (1+ i) n))
+          (setq i (1+ i))
+          (unless (eq (aref string i) ?\n) ; line continuation
+            (push (aref string i) cur)))
+         ((eq c ?')
+          (let ((end (or (string-search "'" string (1+ i)) n)))
+            (setq cur (append (nreverse (string-to-list (substring string (1+ i) end)))
+                              (or cur (list))))
+            (setq i end)))
+         ((eq c ?\")
+          (setq i (1+ i))
+          (setq cur (or cur (list)))
+          (while (and (< i n) (not (eq (aref string i) ?\")))
+            (when (and (eq (aref string i) ?\\) (< (1+ i) n)
+                       (memq (aref string (1+ i)) '(?\\ ?\" ?$ ?`)))
+              (setq i (1+ i)))
+            (push (aref string i) cur)
+            (setq i (1+ i))))
+         (t (push c cur))))
+      (setq i (1+ i)))
+    (when cur (push (apply #'string (nreverse cur)) words))
+    (nreverse words)))
+
 (defun claude-code-ide--parse-command-string (command-string)
   "Parse a command string into (program . args) for terminal exec APIs.
 COMMAND-STRING is a shell command line to parse.
 Returns a cons cell (program . args) where program is the executable
 and args is a list of arguments."
-  (let ((parts (split-string-shell-command command-string)))
+  (let ((parts (claude-code-ide--split-command-words command-string)))
     (cons (car parts) (cdr parts))))
 
 (defun claude-code-ide--resolve-program (program)

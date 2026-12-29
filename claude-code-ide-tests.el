@@ -5280,6 +5280,21 @@ Binds CONFIG and TERM."
       (should-not (file-exists-p repair))
       (should (string-match-p "later words" (buffer-string))))))
 
+(ert-deftest claude-code-ide-test-parse-command-string-keeps-quoted-semicolon ()
+  "A semicolon inside a quoted argument must not split the command line."
+  (let* ((prompt "one; two\n\nthree \"q\" $x")
+         (cmd (concat "claude --append-system-prompt "
+                      (shell-quote-argument prompt) " --x"))
+         (parts (claude-code-ide--parse-command-string cmd)))
+    (should (equal parts (list "claude" "--append-system-prompt" prompt "--x")))))
+
+(ert-deftest claude-code-ide-test-parse-command-string-mcp-config ()
+  "The double-quoted, backslash-escaped JSON of --mcp-config stays one argument."
+  (let ((parts (claude-code-ide--parse-command-string
+                "claude --mcp-config \"{\\\"a\\\": \\\"b c\\\"}\" --allowedTools x y")))
+    (should (equal parts (list "claude" "--mcp-config" "{\"a\": \"b c\"}"
+                               "--allowedTools" "x" "y")))))
+
 (provide 'claude-code-ide-tests)
 
 ;; Local Variables:
